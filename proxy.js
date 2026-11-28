@@ -692,7 +692,14 @@ function isNativeLanguage(translationData) {
   return translationData.originalLanguage === langIso1;
 }
 
-function applyTranslations(show, translationData, context = '') {
+function toSkyhookLanguage(language) {
+  if (!language) return null;
+  if (language.length === 3) return language;
+
+  return Object.entries(LANG_MAP).find(([, value]) => value.iso1 === language)?.[0] ?? language;
+}
+
+function applyTranslations(show, translationData, context = '', nativeShow = null) {
   if (!translationData) return;
 
   const native     = isNativeLanguage(translationData);
@@ -702,6 +709,8 @@ function applyTranslations(show, translationData, context = '') {
   if (doTitle && translationData.name) {
     console.log(`[${context}] title "${show.title}" → "${translationData.name}" (${translationData.source})`);
     show.title = translationData.name;
+  } else if (SHOW_TITLE_MODE === 'native' && nativeShow?.title) {
+    show.title = nativeShow.title;
   }
   if (doOverview && translationData.overview) {
     show.overview = translationData.overview;
@@ -737,7 +746,17 @@ async function handleRequest(req, res) {
         getTranslationData(tvdbId),
       ]);
 
-      applyTranslations(show, translationData, `shows/${tvdbId}`);
+      const nativeLanguage = toSkyhookLanguage(translationData?.originalLanguage);
+      let nativeShow = null;
+      if (SHOW_TITLE_MODE === 'native' && nativeLanguage && !isNativeLanguage(translationData)) {
+        try {
+          nativeShow = await fetchSkyhook(url.pathname.replace(/\/shows\/[a-z]{2,3}\//, `/shows/${nativeLanguage}/`));
+        } catch (err) {
+          console.warn(`Native Skyhook data unavailable for ${tvdbId}:`, err.message);
+        }
+      }
+
+      applyTranslations(show, translationData, `shows/${tvdbId}`, nativeShow);
 
       const native            = isNativeLanguage(translationData);
       const doSeasonTitle     = SEASON_TITLE_MODE     === 'always' || (SEASON_TITLE_MODE     === 'native' && native);
@@ -760,10 +779,16 @@ async function handleRequest(req, res) {
         ]);
 
         if (needsSeasons) {
+          const nativeSeasons = new Map((nativeShow?.seasons ?? []).map(season => [season.seasonNumber, season]));
           show.seasons = await Promise.all(
             show.seasons.map(async (season) => {
               const t = await getSeasonTranslation(season.seasonNumber, tvdbSeasonIds, tmdbId, subLang, subLangIso1);
-              if (doSeasonTitle    && t?.name)     season.name     = t.name;
+              const nativeSeason = nativeSeasons.get(season.seasonNumber);
+              if (doSeasonTitle && t?.name) {
+                season.name = t.name;
+              } else if (SEASON_TITLE_MODE === 'native' && nativeSeason?.name) {
+                season.name = nativeSeason.name;
+              }
               if (doSeasonOverview && t?.overview) season.overview = t.overview;
               return season;
             }),
@@ -772,10 +797,19 @@ async function handleRequest(req, res) {
         }
 
         if (needsEpisodes) {
+          const nativeEpisodes = new Map((nativeShow?.episodes ?? []).map(episode => [
+            `${episode.seasonNumber}:${episode.episodeNumber}`,
+            episode,
+          ]));
           show.episodes = await Promise.all(
             show.episodes.map(async (episode) => {
               const t = await getEpisodeTranslation(episode, tmdbId, subLang, subLangIso1);
-              if (doEpisodeTitle    && t?.name)     episode.title    = t.name;
+              const nativeEpisode = nativeEpisodes.get(`${episode.seasonNumber}:${episode.episodeNumber}`);
+              if (doEpisodeTitle && t?.name) {
+                episode.title = t.name;
+              } else if (EPISODE_TITLE_MODE === 'native' && nativeEpisode?.title) {
+                episode.title = nativeEpisode.title;
+              }
               if (doEpisodeOverview && t?.overview) episode.overview = t.overview;
               return episode;
             }),
