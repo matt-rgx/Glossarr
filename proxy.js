@@ -726,10 +726,11 @@ async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://localhost');
 
   try {
-    // GET /v1/tvdb/shows/en/:tvdbId — fiche détaillée d'une série
-    const showMatch = url.pathname.match(/^\/v1\/tvdb\/shows\/en\/(\d+)$/);
+    // GET /v{1,2}/tvdb/shows/{language}/:tvdbId/:seasonType — fiche détaillée
+    // V4 utilise v1 avec un chemin de langue, V5 utilise v2 avec ISO-639-2.
+    const showMatch = url.pathname.match(/^\/(v1|v2)\/tvdb\/shows\/([a-z]{2,3})\/(\d+)(?:\/([a-z]+))?$/);
     if (req.method === 'GET' && showMatch) {
-      const tvdbId = showMatch[1];
+      const tvdbId = showMatch[3];
 
       const [show, translationData] = await Promise.all([
         fetchSkyhook(url.pathname + url.search),
@@ -787,8 +788,11 @@ async function handleRequest(req, res) {
       return res.end(JSON.stringify(show));
     }
 
-    // GET /v1/tvdb/search/en/ — recherche par nom (plusieurs résultats)
-    if (req.method === 'GET' && url.pathname.startsWith('/v1/tvdb/search/en/')) {
+    // V4 utilise /v1/tvdb/search/{language}/, V5 utilise /v2/tvdb/search/
+    // avec la langue dans la query string.
+    const searchMatch = /^\/v1\/tvdb\/search\/[a-z]{2,3}\/?$/.test(url.pathname) ||
+                        /^\/v2\/tvdb\/search\/?$/.test(url.pathname);
+    if (req.method === 'GET' && searchMatch) {
       const shows      = await fetchSkyhook(url.pathname + url.search);
       const translated = await Promise.all(
         shows.map(async (show) => {
