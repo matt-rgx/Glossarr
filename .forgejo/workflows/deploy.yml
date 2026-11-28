@@ -1,7 +1,7 @@
 name: Deploy Glossarr
 
-# Une seule instance Glossarr est utilisée sur le homelab. Les branches dev et
-# main reconstruisent donc le même conteneur après leur fusion respective.
+# Une seule instance Glossarr est utilisée sur le homelab. Seul dev déclenche
+# sa reconstruction ; main reste la branche de référence pour GitHub.
 on:
   push:
     branches:
@@ -44,6 +44,18 @@ jobs:
           set -euo pipefail
 
           COMPOSE_FILE=/opt/docker/docker-compose/medias/docker-compose.yml
-          timeout 120 docker compose -f "$COMPOSE_FILE" ps glossarr sonarr
-          test "$(docker inspect --format '{{.State.Health.Status}}' glossarr)" = healthy
-          test "$(docker inspect --format '{{.State.Health.Status}}' sonarr)" = healthy
+           timeout 120 docker compose -f "$COMPOSE_FILE" ps glossarr sonarr
+
+           for service in glossarr sonarr; do
+             for attempt in $(seq 1 30); do
+               status="$(docker inspect --format '{{.State.Health.Status}}' "$service")"
+               if [ "$status" = healthy ]; then
+                 break
+               fi
+               if [ "$status" = unhealthy ]; then
+                 exit 1
+               fi
+               sleep 5
+             done
+             test "$(docker inspect --format '{{.State.Health.Status}}' "$service")" = healthy
+           done
