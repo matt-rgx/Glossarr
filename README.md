@@ -156,6 +156,9 @@ The anime mapping is downloaded from GitHub at container startup and cached in m
 ## Configuration
 
 All configuration is done via environment variables passed to the Glossarr container.
+The complete set of application variables is available in `.env.example`.
+The HTTP port is fixed at `3000`; the HTTPS port can be changed with
+`GLOSSARR_PORT`.
 
 ### API Keys
 
