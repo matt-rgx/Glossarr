@@ -35,6 +35,23 @@ Glossarr has **zero npm dependencies**. There is no `node_modules`, no third-par
 
 If you're evaluating whether to run this on your homelab, that's the shortest security audit you'll ever do.
 
+## Sonarr compatibility
+
+Glossarr supports both the SkyHook routes used by Sonarr v4 and the routes
+introduced by Sonarr v5:
+
+| Sonarr version | Search route | Show detail route |
+|---|---|---|
+| v4 | `/v1/tvdb/search/{language}/` | `/v1/tvdb/shows/{language}/{tvdbId}[/{seasonType}]` |
+| v5 | `/v2/tvdb/search?language={language}` | `/v2/tvdb/shows/{language}/{tvdbId}[/{seasonType}]` |
+
+The language used by v5 is the ISO-639-2 code configured through `LANGUAGE`,
+such as `fra` or `eng`. Glossarr keeps the original query parameters, so
+search options such as the requested sort order continue to reach SkyHook.
+
+Both API versions use the same translation and fallback pipeline. Routes that
+Glossarr does not handle explicitly are passed through to SkyHook unchanged.
+
 ## How it works
 
 Sonarr connects to `skyhook.sonarr.tv` over HTTPS to fetch metadata. Glossarr intercepts this traffic by:
