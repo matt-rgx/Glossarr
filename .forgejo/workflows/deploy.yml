@@ -1,0 +1,61 @@
+name: Deploy Glossarr
+
+# Une seule instance Glossarr est utilisée sur le homelab. Seul dev déclenche
+# sa reconstruction ; main reste la branche de référence pour GitHub.
+on:
+  push:
+    branches:
+      - dev
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Update local checkout
+        run: |
+          set -euo pipefail
+
+          REPO=/opt/Glossarr
+          BRANCH="${{ github.ref_name }}"
+
+          git -C "$REPO" fetch forgejo "$BRANCH"
+          git -C "$REPO" checkout -B "$BRANCH" "forgejo/$BRANCH"
+          git -C "$REPO" reset --hard "forgejo/$BRANCH"
+          git -C "$REPO" clean -fd
+
+      - name: Validate source
+        run: |
+          set -euo pipefail
+          node --check /opt/Glossarr/proxy.js
+
+      - name: Build and deploy
+        run: |
+          set -euo pipefail
+
+          COMPOSE_FILE=/opt/docker/docker-compose/medias/docker-compose.yml
+          timeout 900 docker compose -f "$COMPOSE_FILE" config --quiet
+          timeout 900 docker compose -f "$COMPOSE_FILE" build glossarr
+          timeout 900 docker compose -f "$COMPOSE_FILE" up -d --force-recreate glossarr sonarr
+
+      - name: Verify containers
+        run: |
+          set -euo pipefail
+
+          COMPOSE_FILE=/opt/docker/docker-compose/medias/docker-compose.yml
+           timeout 120 docker compose -f "$COMPOSE_FILE" ps glossarr sonarr
+
+           for service in glossarr sonarr; do
+             for attempt in $(seq 1 30); do
+               status="$(docker inspect --format '{{.State.Health.Status}}' "$service")"
+               if [ "$status" = healthy ]; then
+                 break
+               fi
+               if [ "$status" = unhealthy ]; then
+                 exit 1
+               fi
+               sleep 5
+             done
+             test "$(docker inspect --format '{{.State.Health.Status}}' "$service")" = healthy
+           done

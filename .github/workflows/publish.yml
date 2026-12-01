@@ -9,6 +9,7 @@ on:
 
 jobs:
   build-and-push:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     permissions:
       contents: read
