@@ -21,6 +21,17 @@ const CERT_DIR              = process.env.CERT_DIR;
 const ANIME_PRIMARY_SOURCE   = process.env.ANIME_PRIMARY_SOURCE   || null;
 const ANIME_SECONDARY_SOURCE = process.env.ANIME_SECONDARY_SOURCE || null;
 const ANIME_LANGUAGE         = process.env.ANIME_LANGUAGE         || null; // si null, utilise LANGUAGE
+const SKYHOOK_TIMEOUT_MS     = parseInt(process.env.SKYHOOK_TIMEOUT_MS, 10) || 5000;
+const SKYHOOK_MAX_ATTEMPTS   = parseInt(process.env.SKYHOOK_MAX_ATTEMPTS, 10) || 3;
+const SKYHOOK_MAX_TOTAL_MS   = parseInt(process.env.SKYHOOK_MAX_TOTAL_MS, 10) || 10000;
+const SKYHOOK_RETRY_DELAYS   = [250, 500];
+
+let fetchImplementation = globalThis.fetch;
+
+function setFetchImplementation(fetchFn) {
+  if (typeof fetchFn !== 'function') throw new TypeError('fetch implementation must be a function');
+  fetchImplementation = fetchFn;
+}
 
 const PORT_HTTP  = 3000;
 const PORT_HTTPS = parseInt(process.env.GLOSSARR_PORT, 10) || 3443;
@@ -28,23 +39,20 @@ const PORT_HTTPS = parseInt(process.env.GLOSSARR_PORT, 10) || 3443;
 const needsTvdb = PRIMARY_SOURCE === 'tvdb' || SECONDARY_SOURCE === 'tvdb';
 const needsTmdb = PRIMARY_SOURCE === 'tmdb' || SECONDARY_SOURCE === 'tmdb';
 
-if (needsTvdb && !TVDB_API_KEY) {
-  console.error('TVDB_API_KEY is required when TRANSLATION_SOURCE includes tvdb');
-  process.exit(1);
-}
-if (needsTmdb && !TMDB_API_KEY) {
-  console.error('TMDB_API_KEY is required when TRANSLATION_SOURCE includes tmdb');
-  process.exit(1);
-}
-
 const VALID_ANIME_SOURCES = ['anilist', 'kitsu'];
-if (ANIME_PRIMARY_SOURCE   && !VALID_ANIME_SOURCES.includes(ANIME_PRIMARY_SOURCE)) {
-  console.error(`Invalid ANIME_PRIMARY_SOURCE: "${ANIME_PRIMARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
-  process.exit(1);
-}
-if (ANIME_SECONDARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_SECONDARY_SOURCE)) {
-  console.error(`Invalid ANIME_SECONDARY_SOURCE: "${ANIME_SECONDARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
-  process.exit(1);
+function validateConfiguration() {
+  if (needsTvdb && !TVDB_API_KEY) {
+    throw new Error('TVDB_API_KEY is required when TRANSLATION_SOURCE includes tvdb');
+  }
+  if (needsTmdb && !TMDB_API_KEY) {
+    throw new Error('TMDB_API_KEY is required when TRANSLATION_SOURCE includes tmdb');
+  }
+  if (ANIME_PRIMARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_PRIMARY_SOURCE)) {
+    throw new Error(`Invalid ANIME_PRIMARY_SOURCE: "${ANIME_PRIMARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
+  }
+  if (ANIME_SECONDARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_SECONDARY_SOURCE)) {
+    throw new Error(`Invalid ANIME_SECONDARY_SOURCE: "${ANIME_SECONDARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -56,7 +64,7 @@ const animeMap = new Map();
 
 async function loadAnimeMapping() {
   try {
-    const res = await fetch('https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json');
+    const res = await fetchImplementation('https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     for (const entry of data) {
@@ -80,7 +88,7 @@ async function loadAnimeMapping() {
 
 async function getAnilistTranslation(anilistId, lang) {
   try {
-    const res = await fetch('https://graphql.anilist.co', {
+    const res = await fetchImplementation('https://graphql.anilist.co', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -120,7 +128,7 @@ async function getAnilistTranslation(anilistId, lang) {
 
 async function getKitsuTranslation(kitsuId, lang) {
   try {
-    const res = await fetch(`https://kitsu.io/api/edge/anime/${kitsuId}`);
+    const res = await fetchImplementation(`https://kitsu.io/api/edge/anime/${kitsuId}`);
     if (!res.ok) return null;
 
     const { data } = await res.json();
@@ -192,7 +200,7 @@ let tvdbTokenExpiry = 0;
 async function getTvdbToken() {
   if (tvdbToken && Date.now() < tvdbTokenExpiry) return tvdbToken;
 
-  const res = await fetch('https://api4.thetvdb.com/v4/login', {
+  const res = await fetchImplementation('https://api4.thetvdb.com/v4/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apikey: TVDB_API_KEY }),
@@ -217,7 +225,7 @@ const tmdbIdCache = new Map();
 async function resolveTmdbId(tvdbId) {
   if (tmdbIdCache.has(tvdbId)) return tmdbIdCache.get(tvdbId);
 
-  const res = await fetch(
+  const res = await fetchImplementation(
     `https://api.themoviedb.org/3/find/${tvdbId}?external_source=tvdb_id`,
     { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
   );
@@ -236,7 +244,7 @@ const tmdbDetailCache = new Map();
 async function fetchTmdbShowDetail(tmdbId) {
   if (tmdbDetailCache.has(tmdbId)) return tmdbDetailCache.get(tmdbId);
 
-  const res = await fetch(
+  const res = await fetchImplementation(
     `https://api.themoviedb.org/3/tv/${tmdbId}`,
     { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
   );
@@ -257,11 +265,11 @@ async function getTvdbTranslation(tvdbId) {
     const needsOrigLang = SHOW_TITLE_MODE === 'native' || SHOW_OVERVIEW_MODE === 'native';
 
     const [transRes, seriesRes] = await Promise.all([
-      fetch(`https://api4.thetvdb.com/v4/series/${tvdbId}/translations/${LANGUAGE}`, {
+      fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}/translations/${LANGUAGE}`, {
         headers: { Authorization: `Bearer ${token}` },
       }),
       needsOrigLang
-        ? fetch(`https://api4.thetvdb.com/v4/series/${tvdbId}`, {
+         ? fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}`, {
             headers: { Authorization: `Bearer ${token}` },
           })
         : Promise.resolve(null),
@@ -302,7 +310,7 @@ async function getTvdbTranslation(tvdbId) {
 async function getTvdbSeasonIds(tvdbId) {
   try {
     const token = await getTvdbToken();
-    const res = await fetch(`https://api4.thetvdb.com/v4/series/${tvdbId}/seasons`, {
+    const res = await fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}/seasons`, {
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -326,7 +334,7 @@ async function getTvdbSeasonIds(tvdbId) {
 async function getTvdbSeasonTranslation(seasonId, lang = LANGUAGE) {
   try {
     const token = await getTvdbToken();
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api4.thetvdb.com/v4/seasons/${seasonId}/translations/${lang}`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
@@ -349,7 +357,7 @@ async function getTvdbSeasonTranslation(seasonId, lang = LANGUAGE) {
 async function getTvdbEpisodeTranslation(episodeId, lang = LANGUAGE) {
   try {
     const token = await getTvdbToken();
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api4.thetvdb.com/v4/episodes/${episodeId}/translations/${lang}`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
@@ -377,7 +385,7 @@ async function getTmdbTranslation(tvdbId) {
     if (!tmdbId) return null;
 
     const [transRes, detail] = await Promise.all([
-      fetch(`https://api.themoviedb.org/3/tv/${tmdbId}/translations`, {
+      fetchImplementation(`https://api.themoviedb.org/3/tv/${tmdbId}/translations`, {
         headers: { Authorization: `Bearer ${TMDB_API_KEY}` },
       }),
       fetchTmdbShowDetail(tmdbId),
@@ -406,7 +414,7 @@ async function getTmdbTranslation(tvdbId) {
 
 async function getTmdbSeasonTranslation(tmdbId, seasonNumber, iso1 = langIso1) {
   try {
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/translations`,
       { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
@@ -427,7 +435,7 @@ async function getTmdbSeasonTranslation(tmdbId, seasonNumber, iso1 = langIso1) {
 
 async function getTmdbEpisodeTranslation(tmdbId, seasonNumber, episodeNumber, iso1 = langIso1) {
   try {
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/episode/${episodeNumber}/translations`,
       { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
@@ -459,7 +467,7 @@ async function getTmdbShowDefault(tmdbId) {
 
 async function getTmdbSeasonDefault(tmdbId, seasonNumber) {
   try {
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}`,
       { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
@@ -474,7 +482,7 @@ async function getTmdbSeasonDefault(tmdbId, seasonNumber) {
 
 async function getTmdbEpisodeDefault(tmdbId, seasonNumber, episodeNumber) {
   try {
-    const res = await fetch(
+    const res = await fetchImplementation(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/episode/${episodeNumber}`,
       { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
@@ -717,12 +725,113 @@ function applyTranslations(show, translationData, context = '', nativeShow = nul
   }
 }
 
+async function optionalCall(fn, context) {
+  if (!fn) return null;
+  try {
+    return await fn();
+  } catch (err) {
+    console.warn(`${context} failed:`, err.message);
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Skyhook — forward vers le vrai skyhook.sonarr.tv
 // ---------------------------------------------------------------------------
 
+const RETRYABLE_SKYHOOK_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+
+function delay(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+function getRetryAfterMilliseconds(response) {
+  const value = response.headers?.get?.('retry-after');
+  if (!value) return null;
+
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.min(seconds * 1000, 5000));
+
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, Math.min(date - Date.now(), 5000));
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = SKYHOOK_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetchImplementation(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutError = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutError.code = 'ETIMEDOUT';
+      throw timeoutError;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function classifySkyhookError(err) {
+  const code = err?.cause?.code || err?.code;
+  const retryableCodes = new Set([
+    'EAI_AGAIN',
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ENOTFOUND',
+    'ETIMEDOUT',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET',
+  ]);
+
+  return {
+    retryable: retryableCodes.has(code),
+    reason: code || 'unknown',
+  };
+}
+
+async function fetchSkyhookResponse(urlPath) {
+  const url = `https://skyhook.sonarr.tv${urlPath}`;
+  const deadline = Date.now() + SKYHOOK_MAX_TOTAL_MS;
+
+  for (let attempt = 1; attempt <= SKYHOOK_MAX_ATTEMPTS; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const timeoutError = new Error(`Skyhook retry deadline exceeded after ${SKYHOOK_MAX_TOTAL_MS}ms`);
+      timeoutError.code = 'ETIMEDOUT';
+      throw timeoutError;
+    }
+
+    let response;
+    try {
+      response = await fetchWithTimeout(url, {}, Math.min(SKYHOOK_TIMEOUT_MS, remaining));
+    } catch (err) {
+      const classification = classifySkyhookError(err);
+      if (!classification.retryable || attempt === SKYHOOK_MAX_ATTEMPTS) throw err;
+      console.warn(`Skyhook request failed (attempt ${attempt}/${SKYHOOK_MAX_ATTEMPTS}):`, err.message);
+      const retryDelay = Math.min(
+        SKYHOOK_RETRY_DELAYS[attempt - 1] ?? SKYHOOK_RETRY_DELAYS.at(-1),
+        Math.max(0, deadline - Date.now()),
+      );
+      await delay(retryDelay);
+      continue;
+    }
+
+    if (response.ok || !RETRYABLE_SKYHOOK_STATUSES.has(response.status) || attempt === SKYHOOK_MAX_ATTEMPTS) {
+      return response;
+    }
+
+    const retryAfter = response.status === 429 ? getRetryAfterMilliseconds(response) : null;
+    const retryDelay = retryAfter ?? SKYHOOK_RETRY_DELAYS[attempt - 1] ?? SKYHOOK_RETRY_DELAYS.at(-1);
+    console.warn(`Skyhook returned ${response.status} (attempt ${attempt}/${SKYHOOK_MAX_ATTEMPTS}), retrying in ${retryDelay}ms`);
+    await delay(Math.min(retryDelay, Math.max(0, deadline - Date.now())));
+  }
+}
+
 async function fetchSkyhook(urlPath) {
-  const res = await fetch(`https://skyhook.sonarr.tv${urlPath}`);
+  const res = await fetchSkyhookResponse(urlPath);
   if (!res.ok) throw new Error(`Skyhook returned ${res.status} for ${urlPath}`);
   return res.json();
 }
@@ -733,6 +842,7 @@ async function fetchSkyhook(urlPath) {
 
 async function handleRequest(req, res) {
   const url = new URL(req.url, 'http://localhost');
+  let fallbackBody = null;
 
   try {
     // GET /v{1,2}/tvdb/shows/{language}/:tvdbId/:seasonType — fiche détaillée
@@ -740,11 +850,13 @@ async function handleRequest(req, res) {
     const showMatch = url.pathname.match(/^\/(v1|v2)\/tvdb\/shows\/([a-z]{2,3})\/(\d+)(?:\/([a-z]+))?$/);
     if (req.method === 'GET' && showMatch) {
       const tvdbId = showMatch[3];
-
-      const [show, translationData] = await Promise.all([
-        fetchSkyhook(url.pathname + url.search),
-        getTranslationData(tvdbId),
-      ]);
+      const show = await fetchSkyhook(url.pathname + url.search);
+      const originalShow = structuredClone(show);
+      fallbackBody = originalShow;
+      const translationData = await optionalCall(
+        () => getTranslationData(tvdbId),
+        `Translation lookup for show ${tvdbId}`,
+      );
 
       const nativeLanguage = toSkyhookLanguage(translationData?.originalLanguage);
       let nativeShow = null;
@@ -774,26 +886,36 @@ async function handleRequest(req, res) {
 
       if (needsSeasons || needsEpisodes) {
         const [tmdbId, tvdbSeasonIds] = await Promise.all([
-          needsTmdb ? resolveTmdbId(tvdbId) : Promise.resolve(null),
-          needsTvdb && needsSeasons ? getTvdbSeasonIds(tvdbId) : Promise.resolve({}),
+          optionalCall(
+            needsTmdb ? () => resolveTmdbId(tvdbId) : null,
+            `TMDB ID lookup for show ${tvdbId}`,
+          ),
+          optionalCall(
+            needsTvdb && needsSeasons ? () => getTvdbSeasonIds(tvdbId) : null,
+            `TVDB season lookup for show ${tvdbId}`,
+          ).then(value => value ?? {}),
         ]);
 
         if (needsSeasons) {
           const nativeSeasons = new Map((nativeShow?.seasons ?? []).map(season => [season.seasonNumber, season]));
           show.seasons = await Promise.all(
             show.seasons.map(async (season) => {
-              const t = await getSeasonTranslation(season.seasonNumber, tvdbSeasonIds, tmdbId, subLang, subLangIso1);
-              const nativeSeason = nativeSeasons.get(season.seasonNumber);
-              if (doSeasonTitle && t?.name) {
-                season.name = t.name;
-              } else if (SEASON_TITLE_MODE === 'native' && nativeSeason?.name) {
-                season.name = nativeSeason.name;
+              try {
+                const t = await getSeasonTranslation(season.seasonNumber, tvdbSeasonIds, tmdbId, subLang, subLangIso1);
+                const nativeSeason = nativeSeasons.get(season.seasonNumber);
+                if (doSeasonTitle && t?.name) {
+                  season.name = t.name;
+                } else if (SEASON_TITLE_MODE === 'native' && nativeSeason?.name) {
+                  season.name = nativeSeason.name;
+                }
+                if (doSeasonOverview && t?.overview) season.overview = t.overview;
+              } catch (err) {
+                console.warn(`Season ${season.seasonNumber} translation failed for ${tvdbId}:`, err.message);
               }
-              if (doSeasonOverview && t?.overview) season.overview = t.overview;
               return season;
             }),
           );
-          console.log(`[shows/${tvdbId}] ${show.seasons.length} seasons translated`);
+          console.log(`[shows/${tvdbId}] ${show.seasons.length} seasons processed`);
         }
 
         if (needsEpisodes) {
@@ -803,18 +925,22 @@ async function handleRequest(req, res) {
           ]));
           show.episodes = await Promise.all(
             show.episodes.map(async (episode) => {
-              const t = await getEpisodeTranslation(episode, tmdbId, subLang, subLangIso1);
-              const nativeEpisode = nativeEpisodes.get(`${episode.seasonNumber}:${episode.episodeNumber}`);
-              if (doEpisodeTitle && t?.name) {
-                episode.title = t.name;
-              } else if (EPISODE_TITLE_MODE === 'native' && nativeEpisode?.title) {
-                episode.title = nativeEpisode.title;
+              try {
+                const t = await getEpisodeTranslation(episode, tmdbId, subLang, subLangIso1);
+                const nativeEpisode = nativeEpisodes.get(`${episode.seasonNumber}:${episode.episodeNumber}`);
+                if (doEpisodeTitle && t?.name) {
+                  episode.title = t.name;
+                } else if (EPISODE_TITLE_MODE === 'native' && nativeEpisode?.title) {
+                  episode.title = nativeEpisode.title;
+                }
+                if (doEpisodeOverview && t?.overview) episode.overview = t.overview;
+              } catch (err) {
+                console.warn(`Episode ${episode.seasonNumber}x${episode.episodeNumber} translation failed for ${tvdbId}:`, err.message);
               }
-              if (doEpisodeOverview && t?.overview) episode.overview = t.overview;
               return episode;
             }),
           );
-          console.log(`[shows/${tvdbId}] ${show.episodes.length} episodes translated`);
+          console.log(`[shows/${tvdbId}] ${show.episodes.length} episodes processed`);
         }
       }
 
@@ -830,8 +956,14 @@ async function handleRequest(req, res) {
       const shows      = await fetchSkyhook(url.pathname + url.search);
       const translated = await Promise.all(
         shows.map(async (show) => {
-          const translationData = await getTranslationData(show.tvdbId);
-          applyTranslations(show, translationData, `search/${show.tvdbId}`);
+          const originalShow = structuredClone(show);
+          try {
+            const translationData = await getTranslationData(show.tvdbId);
+            applyTranslations(show, translationData, `search/${show.tvdbId}`);
+          } catch (err) {
+            console.warn(`Translation failed for search result ${show.tvdbId}:`, err.message);
+            return originalShow;
+          }
           return show;
         }),
       );
@@ -847,7 +979,7 @@ async function handleRequest(req, res) {
     }
 
     // Catch-all — passthrough transparent vers Skyhook
-    const upstream = await fetch(`https://skyhook.sonarr.tv${url.pathname}${url.search}`);
+    const upstream = await fetchSkyhookResponse(url.pathname + url.search);
     const body     = await upstream.text();
     res.writeHead(upstream.status, {
       'Content-Type': upstream.headers.get('content-type') || 'application/json',
@@ -855,6 +987,11 @@ async function handleRequest(req, res) {
     res.end(body);
 
   } catch (err) {
+    if (fallbackBody !== null) {
+      console.warn(`Translation enrichment failed for ${req.method} ${req.url}, returning original Skyhook data:`, err.message);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(fallbackBody));
+    }
     console.error(`Error handling ${req.method} ${req.url}:`, err.message);
     res.writeHead(502, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Bad gateway', detail: err.message }));
@@ -865,7 +1002,9 @@ async function handleRequest(req, res) {
 // Génération automatique des certificats TLS si absents
 // ---------------------------------------------------------------------------
 
-if (CERT_DIR) {
+function ensureCertificates() {
+  if (!CERT_DIR) return;
+
   const caKey  = path.join(CERT_DIR, 'ca.key');
   const caCrt  = path.join(CERT_DIR, 'ca.crt');
   const srvKey = path.join(CERT_DIR, 'server.key');
@@ -897,7 +1036,10 @@ if (CERT_DIR) {
 // Démarrage async — chargement du mapping anime si nécessaire, puis serveurs
 // ---------------------------------------------------------------------------
 
-(async () => {
+async function startServer() {
+  validateConfiguration();
+  ensureCertificates();
+
   if (ANIME_PRIMARY_SOURCE || ANIME_SECONDARY_SOURCE) {
     await loadAnimeMapping();
   }
@@ -917,4 +1059,21 @@ if (CERT_DIR) {
       console.log(`HTTPS listening on :${PORT_HTTPS} (${logLine})`);
     });
   }
-})();
+}
+
+if (require.main === module) {
+  startServer().catch(err => {
+    console.error('Failed to start Glossarr:', err.message);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = {
+  fetchSkyhook,
+  fetchSkyhookResponse,
+  fetchWithTimeout,
+  handleRequest,
+  classifySkyhookError,
+  setFetchImplementation,
+  startServer,
+};
