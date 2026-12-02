@@ -74,7 +74,7 @@ Glossarr then forwards the request to the real Skyhook, enriches the response wi
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/Gros-Jambon-Fr/Glossarr.git
+git clone https://github.com/matt-rgx/Glossarr.git
 cd Glossarr
 ```
 
