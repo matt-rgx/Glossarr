@@ -251,6 +251,22 @@ Both sources are free and require no API key.
 | `CERT_DIR` | _(none)_ | Path inside the container to the directory containing `server.crt` and `server.key`. Set automatically by the provided `docker-compose.yml`. |
 | `GLOSSARR_PORT` | `3443` | HTTPS port Glossarr listens on. Set to `443` to expose Glossarr directly on the standard HTTPS port (useful when no reverse proxy is involved). |
 
+### SkyHook resilience
+
+SkyHook requests use a bounded retry policy for transient network failures and
+statuses (`408`, `425`, `429`, `500`, `502`, `503`, `504`). Each attempt has a
+timeout, and `429 Retry-After` is respected up to a short maximum delay.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SKYHOOK_TIMEOUT_MS` | `5000` | Maximum duration of one SkyHook request attempt |
+| `SKYHOOK_MAX_ATTEMPTS` | `3` | Total number of attempts for retryable failures |
+| `SKYHOOK_MAX_TOTAL_MS` | `10000` | Maximum duration for all attempts of one request |
+
+Translation is optional enrichment: when a translation provider fails, Glossarr
+keeps the original SkyHook metadata and returns a successful response. Failures
+are isolated per search result, season, and episode where possible.
+
 ## Health check
 
 ```
