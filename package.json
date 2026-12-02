@@ -4,7 +4,8 @@
   "description": "HTTP proxy that translates Sonarr's Skyhook metadata into your language via TVDB and/or TMDB",
   "main": "proxy.js",
   "scripts": {
-    "start": "node proxy.js"
+    "start": "node proxy.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"
