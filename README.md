@@ -122,6 +122,50 @@ Glossarr listens on:
 - Port `3000` — HTTP (healthcheck)
 - Port `443` — HTTPS (Sonarr traffic, via `GLOSSARR_PORT=443` in the provided `docker-compose.yml`)
 
+### Sonarr web/API proxy
+
+Glossarr can proxy the Sonarr web interface and API when `SONARR_UPSTREAM_URL`
+and `SONARR_PROXY_HOSTNAME` are configured. With
+`SONARR_ACTIVITY_AS_NEXT_AIRING=true`, a series without a future `nextAiring`
+receives its existing `lastAired` value in the live API response. This is not
+persisted in Sonarr and does not change episode dates, monitoring, calendar
+data, or downloads.
+
+#### Standalone Docker mode
+
+The provided `docker-compose.yml` publishes Glossarr directly on HTTPS and does
+not require Traefik, Nginx, or Caddy. Keep Sonarr reachable from Glossarr at an
+internal URL, but do not publish Sonarr on the same public hostname.
+
+Set these values in `.env`:
+
+```env
+SONARR_UPSTREAM_URL=http://sonarr:8989
+SONARR_API_KEY=your_sonarr_api_key
+SONARR_PROXY_HOSTNAME=sonarr.example.com
+SONARR_ACTIVITY_AS_NEXT_AIRING=true
+```
+
+Generate the certificate with the public Sonarr hostname in its SAN, then start
+Glossarr:
+
+```bash
+SONARR_PROXY_HOSTNAME=sonarr.example.com ./generate-certs.sh
+docker compose up -d
+```
+
+Point `sonarr.example.com` to the Docker host and open that address. Glossarr
+forwards the browser traffic to Sonarr and keeps the existing SkyHook proxy
+available for Sonarr. The generated `ca.crt` must still be trusted by Sonarr
+for the SkyHook connection.
+
+#### Existing reverse proxies
+
+If the installation already uses Traefik, Nginx, or Caddy, route the public
+Sonarr hostname to Glossarr's HTTPS or HTTP port instead of routing it directly
+to Sonarr. The `SONARR_UPSTREAM_URL` and `SONARR_PROXY_HOSTNAME` settings stay
+the same.
+
 ### 5. Integrate with Sonarr
 
 Add the following to your Sonarr `docker-compose.yml`:

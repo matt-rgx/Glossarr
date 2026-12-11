@@ -25,6 +25,11 @@ const SKYHOOK_TIMEOUT_MS     = parseInt(process.env.SKYHOOK_TIMEOUT_MS, 10) || 5
 const SKYHOOK_MAX_ATTEMPTS   = parseInt(process.env.SKYHOOK_MAX_ATTEMPTS, 10) || 3;
 const SKYHOOK_MAX_TOTAL_MS   = parseInt(process.env.SKYHOOK_MAX_TOTAL_MS, 10) || 10000;
 const SKYHOOK_RETRY_DELAYS   = [250, 500];
+const SONARR_UPSTREAM_URL    = process.env.SONARR_UPSTREAM_URL || null;
+const SONARR_API_KEY         = process.env.SONARR_API_KEY || null;
+const SONARR_TIMEOUT_MS      = parseInt(process.env.SONARR_TIMEOUT_MS, 10) || 5000;
+const SONARR_ACTIVITY_AS_NEXT_AIRING = process.env.SONARR_ACTIVITY_AS_NEXT_AIRING === 'true';
+const SONARR_PROXY_HOSTNAME  = process.env.SONARR_PROXY_HOSTNAME || null;
 
 let fetchImplementation = globalThis.fetch;
 
@@ -52,6 +57,9 @@ function validateConfiguration() {
   }
   if (ANIME_SECONDARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_SECONDARY_SOURCE)) {
     throw new Error(`Invalid ANIME_SECONDARY_SOURCE: "${ANIME_SECONDARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
+  }
+  if (SONARR_PROXY_HOSTNAME && !/^[A-Za-z0-9.-]+$/.test(SONARR_PROXY_HOSTNAME)) {
+    throw new Error('SONARR_PROXY_HOSTNAME must contain only letters, numbers, dots, and hyphens');
   }
 }
 
@@ -830,6 +838,114 @@ async function fetchSkyhookResponse(urlPath) {
   }
 }
 
+function replaceMissingNextAiring(series) {
+  if (!Array.isArray(series)) return series;
+
+  return series.map(item => {
+    if (item && item.nextAiring == null && item.lastAired != null) {
+      return { ...item, nextAiring: item.lastAired };
+    }
+    return item;
+  });
+}
+
+function replaceMissingNextAiringDeep(value) {
+  if (Array.isArray(value)) return value.map(replaceMissingNextAiringDeep);
+  if (!value || typeof value !== 'object') return value;
+
+  const transformed = Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, replaceMissingNextAiringDeep(child)]),
+  );
+  if (transformed.nextAiring == null && transformed.lastAired != null) {
+    transformed.nextAiring = transformed.lastAired;
+  }
+  return transformed;
+}
+
+function isSonarrProxyRequest(req) {
+  if (!SONARR_UPSTREAM_URL) return false;
+  if (!SONARR_PROXY_HOSTNAME) return true;
+
+  const hostname = String(req.headers?.host || '').split(':')[0].toLowerCase();
+  return hostname === SONARR_PROXY_HOSTNAME.toLowerCase();
+}
+
+async function handleSonarrSeries(req, res, url) {
+  const seriesPath = url.pathname.replace(/\/+$/, '');
+  if (!isSonarrProxyRequest(req) || req.method !== 'GET' || seriesPath !== '/api/v3/series') {
+    return false;
+  }
+
+  const upstreamUrl = new URL(url.pathname + url.search, SONARR_UPSTREAM_URL);
+  const headers = {};
+  if (SONARR_API_KEY) headers['X-Api-Key'] = SONARR_API_KEY;
+
+  const upstream = await fetchWithTimeout(upstreamUrl, { headers }, SONARR_TIMEOUT_MS);
+  const contentType = upstream.headers.get('content-type') || 'application/json';
+  let body = await upstream.text();
+
+  if (SONARR_ACTIVITY_AS_NEXT_AIRING && upstream.ok && contentType.includes('json')) {
+    try {
+      body = JSON.stringify(replaceMissingNextAiring(JSON.parse(body)));
+    } catch (err) {
+      console.warn('Sonarr series response is not valid JSON:', err.message);
+    }
+  }
+
+  res.writeHead(upstream.status, { 'Content-Type': contentType });
+  res.end(body);
+  return true;
+}
+
+async function handleSonarrProxy(req, res, url) {
+  if (!isSonarrProxyRequest(req) || url.pathname === '/health') return false;
+
+  const upstreamUrl = new URL(url.pathname + url.search, SONARR_UPSTREAM_URL);
+  const headers = { ...req.headers };
+  delete headers.host;
+  delete headers.connection;
+  if (SONARR_API_KEY) headers['x-api-key'] = SONARR_API_KEY;
+  if (req.headers?.host) {
+    headers.host = req.headers.host;
+    headers['x-forwarded-host'] = req.headers.host;
+  }
+  headers['x-forwarded-proto'] = req.headers?.['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http');
+
+  const options = { method: req.method, headers, redirect: 'manual' };
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    options.body = req;
+    options.duplex = 'half';
+  }
+
+  const upstream = await fetchWithTimeout(upstreamUrl, options, SONARR_TIMEOUT_MS);
+  let responseBody = Buffer.from(await upstream.arrayBuffer());
+  const contentType = upstream.headers.get('content-type') || '';
+  if (SONARR_ACTIVITY_AS_NEXT_AIRING && upstream.ok && contentType.includes('json')) {
+    try {
+      responseBody = Buffer.from(JSON.stringify(replaceMissingNextAiringDeep(JSON.parse(responseBody.toString()))));
+    } catch (err) {
+      console.warn('Sonarr JSON response could not be transformed:', err.message);
+    }
+  }
+
+  const responseHeaders = {};
+  upstream.headers.forEach((value, key) => {
+    if (!['connection', 'content-encoding', 'content-length', 'transfer-encoding'].includes(key)) {
+      responseHeaders[key] = value;
+    }
+  });
+  const location = upstream.headers.get('location');
+  if (location && req.headers?.host) {
+    const target = new URL(location, upstreamUrl);
+    const protocol = req.headers['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http');
+    responseHeaders.location = `${protocol}://${req.headers.host}${target.pathname}${target.search}${target.hash}`;
+  }
+
+  res.writeHead(upstream.status, responseHeaders);
+  res.end(responseBody);
+  return true;
+}
+
 async function fetchSkyhook(urlPath) {
   const res = await fetchSkyhookResponse(urlPath);
   if (!res.ok) throw new Error(`Skyhook returned ${res.status} for ${urlPath}`);
@@ -845,6 +961,9 @@ async function handleRequest(req, res) {
   let fallbackBody = null;
 
   try {
+    if (await handleSonarrSeries(req, res, url)) return;
+    if (await handleSonarrProxy(req, res, url)) return;
+
     // GET /v{1,2}/tvdb/shows/{language}/:tvdbId/:seasonType — fiche détaillée
     // V4 utilise v1 avec un chemin de langue, V5 utilise v2 avec ISO-639-2.
     const showMatch = url.pathname.match(/^\/(v1|v2)\/tvdb\/shows\/([a-z]{2,3})\/(\d+)(?:\/([a-z]+))?$/);
@@ -1015,12 +1134,17 @@ function ensureCertificates() {
   if (!fs.existsSync(srvCrt) || !fs.existsSync(srvKey)) {
     console.log('TLS certificates not found — generating...');
     fs.mkdirSync(CERT_DIR, { recursive: true });
-    fs.writeFileSync(sanTmp, 'subjectAltName=DNS:skyhook.sonarr.tv');
+    const certificateNames = ['skyhook.sonarr.tv'];
+    if (SONARR_PROXY_HOSTNAME && !certificateNames.includes(SONARR_PROXY_HOSTNAME)) {
+      certificateNames.push(SONARR_PROXY_HOSTNAME);
+    }
+    const certificateSubject = SONARR_PROXY_HOSTNAME || 'skyhook.sonarr.tv';
+    fs.writeFileSync(sanTmp, `subjectAltName=${certificateNames.map(name => `DNS:${name}`).join(',')}`);
     try {
       execSync(`openssl genrsa -out "${caKey}" 4096 2>/dev/null`);
       execSync(`openssl req -new -x509 -days 3650 -key "${caKey}" -out "${caCrt}" -subj "/CN=Glossarr CA"`);
       execSync(`openssl genrsa -out "${srvKey}" 2048 2>/dev/null`);
-      execSync(`openssl req -new -key "${srvKey}" -out "${csrTmp}" -subj "/CN=skyhook.sonarr.tv"`);
+      execSync(`openssl req -new -key "${srvKey}" -out "${csrTmp}" -subj "/CN=${certificateSubject}"`);
       execSync(`openssl x509 -req -days 3650 -in "${csrTmp}" -CA "${caCrt}" -CAkey "${caKey}" -CAcreateserial -out "${srvCrt}" -extfile "${sanTmp}"`);
       console.log(`TLS certificates generated in ${CERT_DIR}`);
       console.log(`  → ca.crt: mount this into Sonarr to trust Glossarr`);
@@ -1071,6 +1195,10 @@ if (require.main === module) {
 module.exports = {
   fetchSkyhook,
   fetchSkyhookResponse,
+  replaceMissingNextAiring,
+  isSonarrProxyRequest,
+  handleSonarrSeries,
+  handleSonarrProxy,
   fetchWithTimeout,
   handleRequest,
   classifySkyhookError,

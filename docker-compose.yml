@@ -5,7 +5,7 @@ services:
     container_name: glossarr
     restart: unless-stopped
     ports:
-      - "443:3443"   # HTTPS — Sonarr traffic
+      - "443:3443"   # HTTPS — public Sonarr web/API and SkyHook proxy
       - "3000:3000"  # HTTP  — healthcheck
     env_file:
       - .env

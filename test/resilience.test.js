@@ -1,12 +1,16 @@
 'use strict';
 
 process.env.TVDB_API_KEY = 'test-key';
+process.env.SONARR_UPSTREAM_URL = 'http://sonarr.test';
+process.env.SONARR_PROXY_HOSTNAME = 'sonarr.test';
+process.env.SONARR_ACTIVITY_AS_NEXT_AIRING = 'true';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   fetchSkyhook,
   fetchWithTimeout,
+  replaceMissingNextAiring,
   handleRequest,
   classifySkyhookError,
   setFetchImplementation,
@@ -19,8 +23,8 @@ function jsonResponse(body, status = 200, headers = {}) {
   });
 }
 
-function request(path) {
-  return { method: 'GET', url: path };
+function request(path, host = 'skyhook.sonarr.tv') {
+  return { method: 'GET', url: path, headers: { host } };
 }
 
 function responseCapture() {
@@ -39,6 +43,72 @@ function responseCapture() {
 }
 
 test.afterEach(() => setFetchImplementation(globalThis.fetch));
+
+test('uses lastAired as the live nextAiring fallback without changing input data', () => {
+  const series = [
+    { title: 'Continuing', nextAiring: '2027-01-10T20:00:00Z', lastAired: '2026-12-01T20:00:00Z' },
+    { title: 'Ended recently', nextAiring: null, lastAired: '2026-12-08T20:00:00Z' },
+    { title: 'No date', nextAiring: null, lastAired: null },
+  ];
+
+  const transformed = replaceMissingNextAiring(series);
+
+  assert.equal(transformed[0].nextAiring, '2027-01-10T20:00:00Z');
+  assert.equal(transformed[1].nextAiring, '2026-12-08T20:00:00Z');
+  assert.equal(transformed[2].nextAiring, null);
+  assert.equal(series[1].nextAiring, null);
+});
+
+test('rewrites the Sonarr series API response in the live proxy path', async () => {
+  const original = [
+    { id: 1, title: 'Ended recently', nextAiring: null, lastAired: '2026-12-08T20:00:00Z' },
+    { id: 2, title: 'Continuing', nextAiring: '2027-01-10T20:00:00Z', lastAired: '2026-12-01T20:00:00Z' },
+  ];
+
+  setFetchImplementation(async (url) => {
+    assert.equal(url.toString(), 'http://sonarr.test/api/v3/series?includeSeasonImages=true');
+    return jsonResponse(original);
+  });
+
+  const res = responseCapture();
+  await handleRequest(request('/api/v3/series?includeSeasonImages=true', 'sonarr.test'), res);
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), [
+    { id: 1, title: 'Ended recently', nextAiring: '2026-12-08T20:00:00Z', lastAired: '2026-12-08T20:00:00Z' },
+    { id: 2, title: 'Continuing', nextAiring: '2027-01-10T20:00:00Z', lastAired: '2026-12-01T20:00:00Z' },
+  ]);
+});
+
+test('rewrites the Sonarr series API response with a trailing slash', async () => {
+  setFetchImplementation(async (url) => {
+    assert.equal(url.toString(), 'http://sonarr.test/api/v3/series/?includeSeasonImages=true');
+    return jsonResponse([{ nextAiring: null, lastAired: '2026-12-08T20:00:00Z' }]);
+  });
+
+  const res = responseCapture();
+  await handleRequest(request('/api/v3/series/?includeSeasonImages=true', 'sonarr.test'), res);
+
+  assert.equal(JSON.parse(res.body)[0].nextAiring, '2026-12-08T20:00:00Z');
+});
+
+test('forwards non-series Sonarr routes through the configured upstream', async () => {
+  setFetchImplementation(async (url, options) => {
+    assert.equal(url.toString(), 'http://sonarr.test/');
+    assert.equal(options.method, 'GET');
+    return new Response('<html>Sonarr</html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+  });
+
+  const res = responseCapture();
+  await handleRequest(request('/', 'sonarr.test'), res);
+
+  assert.equal(res.status, 200);
+  assert.equal(res.headers['content-type'], 'text/html');
+  assert.equal(res.body.toString(), '<html>Sonarr</html>');
+});
 
 test('only retries known transient network errors', () => {
   assert.deepEqual(classifySkyhookError({ code: 'ECONNRESET' }), {
