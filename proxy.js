@@ -9,6 +9,7 @@ const { execSync } = require('child_process');
 const LANGUAGE              = process.env.LANGUAGE                     || 'fra';
 const TVDB_API_KEY          = process.env.TVDB_API_KEY;
 const TMDB_API_KEY          = process.env.TMDB_API_KEY;
+const TMDB_REGION            = (process.env.TMDB_REGION || '').trim().toUpperCase() || null;
 const PRIMARY_SOURCE        = process.env.PRIMARY_TRANSLATION_SOURCE   || 'tvdb';
 const SECONDARY_SOURCE      = process.env.SECONDARY_TRANSLATION_SOURCE || null;
 const SHOW_TITLE_MODE       = process.env.SHOW_TITLE_MODE              || 'native';
@@ -60,6 +61,9 @@ function validateConfiguration() {
   }
   if (SONARR_PROXY_HOSTNAME && !/^[A-Za-z0-9.-]+$/.test(SONARR_PROXY_HOSTNAME)) {
     throw new Error('SONARR_PROXY_HOSTNAME must contain only letters, numbers, dots, and hyphens');
+  }
+  if (TMDB_REGION && !/^[A-Z]{2}$/.test(TMDB_REGION)) {
+    throw new Error('TMDB_REGION must be a two-letter ISO 3166-1 alpha-2 code');
   }
 }
 
@@ -198,6 +202,34 @@ const LANG_MAP = {
 const tmdbLocale = LANG_MAP[LANGUAGE]?.tmdbLocale ?? `${LANGUAGE.slice(0, 2)}-${LANGUAGE.slice(0, 2).toUpperCase()}`;
 const langIso1   = LANG_MAP[LANGUAGE]?.iso1       ?? LANGUAGE.slice(0, 2);
 
+function buildTmdbRequest(url, apiKey = TMDB_API_KEY, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  const isReadAccessToken = apiKey?.split('.').length === 3;
+
+  if (isReadAccessToken) {
+    headers.Authorization = `Bearer ${apiKey}`;
+    return { url, options: { ...options, headers } };
+  }
+
+  const requestUrl = new URL(url);
+  requestUrl.searchParams.set('api_key', apiKey);
+  return { url: requestUrl, options: { ...options, headers } };
+}
+
+function tmdbRequest(url, options = {}) {
+  const request = buildTmdbRequest(url, TMDB_API_KEY, options);
+  return fetchImplementation(request.url, request.options);
+}
+
+function selectTmdbTranslation(translations, iso1 = langIso1, region = TMDB_REGION) {
+  const languageMatches = (translations ?? []).filter(translation => translation.iso_639_1 === iso1);
+  if (!region) return languageMatches[0] ?? null;
+
+  return languageMatches.find(translation => translation.iso_3166_1?.toUpperCase() === region)
+    ?? languageMatches[0]
+    ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // TVDB — authentification et cache du token JWT (valide ~1 mois, on rafraîchit à 23h)
 // ---------------------------------------------------------------------------
@@ -233,9 +265,8 @@ const tmdbIdCache = new Map();
 async function resolveTmdbId(tvdbId) {
   if (tmdbIdCache.has(tvdbId)) return tmdbIdCache.get(tvdbId);
 
-  const res = await fetchImplementation(
+  const res = await tmdbRequest(
     `https://api.themoviedb.org/3/find/${tvdbId}?external_source=tvdb_id`,
-    { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
   );
 
   const tmdbId = res.ok ? ((await res.json()).tv_results?.[0]?.id ?? null) : null;
@@ -252,9 +283,8 @@ const tmdbDetailCache = new Map();
 async function fetchTmdbShowDetail(tmdbId) {
   if (tmdbDetailCache.has(tmdbId)) return tmdbDetailCache.get(tmdbId);
 
-  const res = await fetchImplementation(
+  const res = await tmdbRequest(
     `https://api.themoviedb.org/3/tv/${tmdbId}`,
-    { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
   );
 
   const data = res.ok ? await res.json() : null;
@@ -393,16 +423,14 @@ async function getTmdbTranslation(tvdbId) {
     if (!tmdbId) return null;
 
     const [transRes, detail] = await Promise.all([
-      fetchImplementation(`https://api.themoviedb.org/3/tv/${tmdbId}/translations`, {
-        headers: { Authorization: `Bearer ${TMDB_API_KEY}` },
-      }),
+      tmdbRequest(`https://api.themoviedb.org/3/tv/${tmdbId}/translations`),
       fetchTmdbShowDetail(tmdbId),
     ]);
 
     if (!transRes.ok) return null;
 
     const { translations } = await transRes.json();
-    const langTrans = translations?.find(t => t.iso_639_1 === langIso1);
+    const langTrans = selectTmdbTranslation(translations);
 
     return {
       name:             langTrans?.data?.name     || null,
@@ -422,14 +450,13 @@ async function getTmdbTranslation(tvdbId) {
 
 async function getTmdbSeasonTranslation(tmdbId, seasonNumber, iso1 = langIso1) {
   try {
-    const res = await fetchImplementation(
+    const res = await tmdbRequest(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/translations`,
-      { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
     if (!res.ok) return null;
 
     const { translations } = await res.json();
-    const langTrans = translations?.find(t => t.iso_639_1 === iso1);
+    const langTrans = selectTmdbTranslation(translations, iso1);
     return { name: langTrans?.data?.name || null, overview: langTrans?.data?.overview || null };
   } catch (err) {
     console.warn(`TMDB season translation fetch failed (tmdbId ${tmdbId}, season ${seasonNumber}):`, err.message);
@@ -443,14 +470,13 @@ async function getTmdbSeasonTranslation(tmdbId, seasonNumber, iso1 = langIso1) {
 
 async function getTmdbEpisodeTranslation(tmdbId, seasonNumber, episodeNumber, iso1 = langIso1) {
   try {
-    const res = await fetchImplementation(
+    const res = await tmdbRequest(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/episode/${episodeNumber}/translations`,
-      { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
     if (!res.ok) return null;
 
     const { translations } = await res.json();
-    const langTrans = translations?.find(t => t.iso_639_1 === iso1);
+    const langTrans = selectTmdbTranslation(translations, iso1);
     return { name: langTrans?.data?.name || null, overview: langTrans?.data?.overview || null };
   } catch (err) {
     console.warn(`TMDB episode translation fetch failed (tmdbId ${tmdbId}, S${seasonNumber}E${episodeNumber}):`, err.message);
@@ -475,9 +501,8 @@ async function getTmdbShowDefault(tmdbId) {
 
 async function getTmdbSeasonDefault(tmdbId, seasonNumber) {
   try {
-    const res = await fetchImplementation(
+    const res = await tmdbRequest(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}`,
-      { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -490,9 +515,8 @@ async function getTmdbSeasonDefault(tmdbId, seasonNumber) {
 
 async function getTmdbEpisodeDefault(tmdbId, seasonNumber, episodeNumber) {
   try {
-    const res = await fetchImplementation(
+    const res = await tmdbRequest(
       `https://api.themoviedb.org/3/tv/${tmdbId}/season/${seasonNumber}/episode/${episodeNumber}`,
-      { headers: { Authorization: `Bearer ${TMDB_API_KEY}` } },
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -1196,6 +1220,8 @@ module.exports = {
   fetchSkyhook,
   fetchSkyhookResponse,
   replaceMissingNextAiring,
+  buildTmdbRequest,
+  selectTmdbTranslation,
   isSonarrProxyRequest,
   handleSonarrSeries,
   handleSonarrProxy,

@@ -10,6 +10,8 @@ const assert = require('node:assert/strict');
 const {
   fetchSkyhook,
   fetchWithTimeout,
+  buildTmdbRequest,
+  selectTmdbTranslation,
   replaceMissingNextAiring,
   handleRequest,
   classifySkyhookError,
@@ -43,6 +45,34 @@ function responseCapture() {
 }
 
 test.afterEach(() => setFetchImplementation(globalThis.fetch));
+
+test('uses the correct TMDB authentication mode for each credential type', () => {
+  const apiKeyRequest = buildTmdbRequest(
+    'https://api.themoviedb.org/3/tv/123?language=es-MX',
+    'a'.repeat(32),
+  );
+  assert.equal(apiKeyRequest.url.searchParams.get('api_key'), 'a'.repeat(32));
+  assert.equal(apiKeyRequest.options.headers.Authorization, undefined);
+
+  const tokenRequest = buildTmdbRequest(
+    'https://api.themoviedb.org/3/tv/123',
+    'eyJheader.payload.signature',
+  );
+  assert.equal(tokenRequest.url, 'https://api.themoviedb.org/3/tv/123');
+  assert.equal(tokenRequest.options.headers.Authorization, 'Bearer eyJheader.payload.signature');
+});
+
+test('prefers the requested TMDB region and falls back to the language', () => {
+  const translations = [
+    { iso_639_1: 'es', iso_3166_1: 'MX', data: { name: 'México' } },
+    { iso_639_1: 'es', iso_3166_1: 'ES', data: { name: 'España' } },
+    { iso_639_1: 'en', iso_3166_1: 'US', data: { name: 'English' } },
+  ];
+
+  assert.equal(selectTmdbTranslation(translations, 'es', 'ES').data.name, 'España');
+  assert.equal(selectTmdbTranslation(translations, 'es', 'AR').data.name, 'México');
+  assert.equal(selectTmdbTranslation(translations, 'es').data.name, 'México');
+});
 
 test('uses lastAired as the live nextAiring fallback without changing input data', () => {
   const series = [

@@ -66,7 +66,7 @@ Glossarr then forwards the request to the real Skyhook, enriches the response wi
 
 - Docker & Docker Compose
 - A free [TVDB API key](https://thetvdb.com/api-information) — required if using TVDB
-- A free [TMDB Read Access Token](https://www.themoviedb.org/settings/api) — required if using TMDB
+- A free [TMDB API key or Read Access Token](https://www.themoviedb.org/settings/api) — required if using TMDB
 - `openssl` — to generate TLS certificates
 
 ## Installation
@@ -226,7 +226,7 @@ The HTTP port is fixed at `3000`; the HTTPS port can be changed with
 | Variable | Required | Description |
 |---|---|---|
 | `TVDB_API_KEY` | If using TVDB | TVDB v4 API key |
-| `TMDB_API_KEY` | If using TMDB | TMDB Read Access Token |
+| `TMDB_API_KEY` | If using TMDB | TMDB API key or Read Access Token |
 
 ### Language
 
@@ -242,6 +242,21 @@ The HTTP port is fixed at `3000`; the HTTPS port can be changed with
 | `SECONDARY_TRANSLATION_SOURCE` | _(none)_ | `tvdb`, `tmdb` | Fallback source if a field is missing from the primary |
 
 When both sources are configured, Glossarr fetches from both in parallel and merges results field by field — title and overview are resolved independently.
+
+### TMDB regional variants
+
+Set `TMDB_REGION` to an ISO 3166-1 alpha-2 code when the configured language
+has regional variants, such as `ES` or `MX` for Spanish, `FR` or `CA` for
+French, or `PT` or `BR` for Portuguese. Glossarr prefers a TMDB translation
+with the requested language and region, then falls back to the first
+translation with the requested language when that region is unavailable.
+
+```env
+LANGUAGE=spa
+TMDB_REGION=MX
+```
+
+When `TMDB_REGION` is empty, the existing language-only selection is preserved.
 
 ### Translation modes
 
