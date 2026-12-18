@@ -308,10 +308,11 @@ PLACEHOLDER_VALUES=TBA,TBD
 
 `SHOW_POSTER_MODE` applies the same language-aware policy to the first existing
 `poster` image on a series detail response. Posters are selected from TMDB using
-the configured `LANGUAGE`. `always` attempts to use a poster in the configured
-language for every show, `native` uses a poster in the show's original language,
-and `never` leaves SkyHook artwork unchanged. Localized banners are selected
-from TVDB when available. If an artwork provider has no matching image, or the
+the configured `LANGUAGE`. `always` attempts to use artwork in the configured
+language for every show, `native` uses the show's original language, and `never`
+leaves SkyHook artwork unchanged. Posters and backdrops come from TMDB; TVDB
+provides banner artwork, with the configured primary/secondary source order
+used for banner fallback. If an artwork provider has no matching image, or the
 request fails, the original SkyHook artwork is returned unchanged. Fanart,
 season images, and episode images are not modified.
 
