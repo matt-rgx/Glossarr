@@ -4,68 +4,61 @@ const https = require('https');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
 
-const LANGUAGE              = process.env.LANGUAGE                     || 'fra';
-const TVDB_API_KEY          = process.env.TVDB_API_KEY;
-const TMDB_API_KEY          = process.env.TMDB_API_KEY;
-const TMDB_REGION            = (process.env.TMDB_REGION || '').trim().toUpperCase() || null;
-const PRIMARY_SOURCE        = process.env.PRIMARY_TRANSLATION_SOURCE   || 'tvdb';
-const SECONDARY_SOURCE      = process.env.SECONDARY_TRANSLATION_SOURCE || null;
-const SHOW_TITLE_MODE       = process.env.SHOW_TITLE_MODE              || 'native';
-const SHOW_OVERVIEW_MODE    = process.env.SHOW_OVERVIEW_MODE           || 'always';
-const SEASON_TITLE_MODE     = process.env.SEASON_TITLE_MODE            || 'native';
-const SEASON_OVERVIEW_MODE  = process.env.SEASON_OVERVIEW_MODE         || 'always';
-const EPISODE_TITLE_MODE    = process.env.EPISODE_TITLE_MODE           || 'native';
-const EPISODE_OVERVIEW_MODE = process.env.EPISODE_OVERVIEW_MODE        || 'always';
-const CERT_DIR              = process.env.CERT_DIR;
-const ANIME_PRIMARY_SOURCE   = process.env.ANIME_PRIMARY_SOURCE   || null;
-const ANIME_SECONDARY_SOURCE = process.env.ANIME_SECONDARY_SOURCE || null;
-const ANIME_LANGUAGE         = process.env.ANIME_LANGUAGE         || null; // si null, utilise LANGUAGE
-const SKYHOOK_TIMEOUT_MS     = parseInt(process.env.SKYHOOK_TIMEOUT_MS, 10) || 5000;
-const SKYHOOK_MAX_ATTEMPTS   = parseInt(process.env.SKYHOOK_MAX_ATTEMPTS, 10) || 3;
-const SKYHOOK_MAX_TOTAL_MS   = parseInt(process.env.SKYHOOK_MAX_TOTAL_MS, 10) || 10000;
-const SKYHOOK_RETRY_DELAYS   = [250, 500];
-const SONARR_UPSTREAM_URL    = process.env.SONARR_UPSTREAM_URL || null;
-const SONARR_API_KEY         = process.env.SONARR_API_KEY || null;
-const SONARR_TIMEOUT_MS      = parseInt(process.env.SONARR_TIMEOUT_MS, 10) || 5000;
-const SONARR_ACTIVITY_AS_NEXT_AIRING = process.env.SONARR_ACTIVITY_AS_NEXT_AIRING === 'true';
-const SONARR_PROXY_HOSTNAME  = process.env.SONARR_PROXY_HOSTNAME || null;
+const { config, validateConfiguration } = require('./src/config');
+const {
+  fetchWithTimeout,
+  getFetchImplementation,
+  setFetchImplementation,
+} = require('./src/http-client');
+const {
+  classifySkyhookError,
+  fetchSkyhook,
+  fetchSkyhookResponse,
+  normalizeSkyhookPath,
+} = require('./src/skyhook-client');
+const {
+  handleSonarrProxy,
+  handleSonarrSeries,
+  handleSonarrUpgrade,
+  isSonarrProxyRequest,
+  replaceMissingNextAiring,
+} = require('./src/sonarr-proxy');
+const { ensureCertificates } = require('./src/tls');
 
-let fetchImplementation = globalThis.fetch;
-
-function setFetchImplementation(fetchFn) {
-  if (typeof fetchFn !== 'function') throw new TypeError('fetch implementation must be a function');
-  fetchImplementation = fetchFn;
-}
-
-const PORT_HTTP  = 3000;
-const PORT_HTTPS = parseInt(process.env.GLOSSARR_PORT, 10) || 3443;
+const {
+  language: LANGUAGE,
+  tvdbApiKey: TVDB_API_KEY,
+  tmdbApiKey: TMDB_API_KEY,
+  tmdbRegion: TMDB_REGION,
+  primarySource: PRIMARY_SOURCE,
+  secondarySource: SECONDARY_SOURCE,
+  showTitleMode: SHOW_TITLE_MODE,
+  showOverviewMode: SHOW_OVERVIEW_MODE,
+  showPosterMode: SHOW_POSTER_MODE,
+  seasonTitleMode: SEASON_TITLE_MODE,
+  seasonOverviewMode: SEASON_OVERVIEW_MODE,
+  episodeTitleMode: EPISODE_TITLE_MODE,
+  episodeOverviewMode: EPISODE_OVERVIEW_MODE,
+  showTitlePlaceholderFallback: SHOW_TITLE_PLACEHOLDER_FALLBACK,
+  showOverviewPlaceholderFallback: SHOW_OVERVIEW_PLACEHOLDER_FALLBACK,
+  seasonTitlePlaceholderFallback: SEASON_TITLE_PLACEHOLDER_FALLBACK,
+  seasonOverviewPlaceholderFallback: SEASON_OVERVIEW_PLACEHOLDER_FALLBACK,
+  episodeTitlePlaceholderFallback: EPISODE_TITLE_PLACEHOLDER_FALLBACK,
+  episodeOverviewPlaceholderFallback: EPISODE_OVERVIEW_PLACEHOLDER_FALLBACK,
+  placeholderValues: PLACEHOLDER_VALUES,
+  certDir: CERT_DIR,
+  animePrimarySource: ANIME_PRIMARY_SOURCE,
+  animeSecondarySource: ANIME_SECONDARY_SOURCE,
+  animeLanguage: ANIME_LANGUAGE,
+  translationMaxConcurrency: TRANSLATION_MAX_CONCURRENCY,
+  sonarrProxyHostname: SONARR_PROXY_HOSTNAME,
+  portHttp: PORT_HTTP,
+  portHttps: PORT_HTTPS,
+} = config;
 
 const needsTvdb = PRIMARY_SOURCE === 'tvdb' || SECONDARY_SOURCE === 'tvdb';
-const needsTmdb = PRIMARY_SOURCE === 'tmdb' || SECONDARY_SOURCE === 'tmdb';
-
-const VALID_ANIME_SOURCES = ['anilist', 'kitsu'];
-function validateConfiguration() {
-  if (needsTvdb && !TVDB_API_KEY) {
-    throw new Error('TVDB_API_KEY is required when TRANSLATION_SOURCE includes tvdb');
-  }
-  if (needsTmdb && !TMDB_API_KEY) {
-    throw new Error('TMDB_API_KEY is required when TRANSLATION_SOURCE includes tmdb');
-  }
-  if (ANIME_PRIMARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_PRIMARY_SOURCE)) {
-    throw new Error(`Invalid ANIME_PRIMARY_SOURCE: "${ANIME_PRIMARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
-  }
-  if (ANIME_SECONDARY_SOURCE && !VALID_ANIME_SOURCES.includes(ANIME_SECONDARY_SOURCE)) {
-    throw new Error(`Invalid ANIME_SECONDARY_SOURCE: "${ANIME_SECONDARY_SOURCE}". Valid values: ${VALID_ANIME_SOURCES.join(', ')}`);
-  }
-  if (SONARR_PROXY_HOSTNAME && !/^[A-Za-z0-9.-]+$/.test(SONARR_PROXY_HOSTNAME)) {
-    throw new Error('SONARR_PROXY_HOSTNAME must contain only letters, numbers, dots, and hyphens');
-  }
-  if (TMDB_REGION && !/^[A-Z]{2}$/.test(TMDB_REGION)) {
-    throw new Error('TMDB_REGION must be a two-letter ISO 3166-1 alpha-2 code');
-  }
-}
+const needsTmdb = PRIMARY_SOURCE === 'tmdb' || SECONDARY_SOURCE === 'tmdb' || SHOW_POSTER_MODE !== 'never';
 
 // ---------------------------------------------------------------------------
 // Anime mapping — chargement au démarrage depuis Fribb/anime-lists
@@ -76,7 +69,7 @@ const animeMap = new Map();
 
 async function loadAnimeMapping() {
   try {
-    const res = await fetchImplementation('https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json');
+    const res = await getFetchImplementation()('https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     for (const entry of data) {
@@ -89,7 +82,7 @@ async function loadAnimeMapping() {
     }
     console.log(`Anime mapping loaded: ${animeMap.size} entries`);
   } catch (err) {
-    console.warn('Failed to load anime mapping — ANIME_* sources disabled:', err.message);
+    console.warn('Failed to load anime mapping — ANIME_* sources disabled:', formatError(err));
   }
 }
 
@@ -100,7 +93,7 @@ async function loadAnimeMapping() {
 
 async function getAnilistTranslation(anilistId, lang) {
   try {
-    const res = await fetchImplementation('https://graphql.anilist.co', {
+    const res = await getFetchImplementation()('https://graphql.anilist.co', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -128,7 +121,7 @@ async function getAnilistTranslation(anilistId, lang) {
 
     return { name: name || null, overview, source: 'anilist' };
   } catch (err) {
-    console.warn(`AniList translation failed for anilistId ${anilistId}:`, err.message);
+    console.warn(`AniList translation failed for anilistId ${anilistId}:`, formatError(err));
     return null;
   }
 }
@@ -140,7 +133,7 @@ async function getAnilistTranslation(anilistId, lang) {
 
 async function getKitsuTranslation(kitsuId, lang) {
   try {
-    const res = await fetchImplementation(`https://kitsu.io/api/edge/anime/${kitsuId}`);
+    const res = await getFetchImplementation()(`https://kitsu.io/api/edge/anime/${kitsuId}`);
     if (!res.ok) return null;
 
     const { data } = await res.json();
@@ -160,7 +153,7 @@ async function getKitsuTranslation(kitsuId, lang) {
 
     return { name: name || null, overview, source: 'kitsu' };
   } catch (err) {
-    console.warn(`Kitsu translation failed for kitsuId ${kitsuId}:`, err.message);
+    console.warn(`Kitsu translation failed for kitsuId ${kitsuId}:`, formatError(err));
     return null;
   }
 }
@@ -218,7 +211,7 @@ function buildTmdbRequest(url, apiKey = TMDB_API_KEY, options = {}) {
 
 function tmdbRequest(url, options = {}) {
   const request = buildTmdbRequest(url, TMDB_API_KEY, options);
-  return fetchImplementation(request.url, request.options);
+  return getFetchImplementation()(request.url, request.options);
 }
 
 function selectTmdbTranslation(translations, iso1 = langIso1, region = TMDB_REGION) {
@@ -228,6 +221,107 @@ function selectTmdbTranslation(translations, iso1 = langIso1, region = TMDB_REGI
   return languageMatches.find(translation => translation.iso_3166_1?.toUpperCase() === region)
     ?? languageMatches[0]
     ?? null;
+}
+
+function selectTmdbPoster(posters, iso1 = langIso1) {
+  return (posters ?? []).find(poster => poster?.iso_639_1 === iso1 && poster.file_path)
+    ?? (posters ?? []).find(poster => poster?.iso_639_1 == null && poster.file_path)
+    ?? null;
+}
+
+function selectTmdbBackdrop(backdrops, iso1 = langIso1) {
+  return (backdrops ?? []).find(backdrop => backdrop?.iso_639_1 === iso1 && backdrop.file_path)
+    ?? (backdrops ?? []).find(backdrop => backdrop?.iso_639_1 == null && backdrop.file_path)
+    ?? null;
+}
+
+function applyLocalizedPoster(show, poster) {
+  if (!poster?.file_path || !Array.isArray(show?.images)) return show;
+
+  const imageUrl = `https://image.tmdb.org/t/p/original${poster.file_path}`;
+  const posterIndex = show.images.findIndex(
+    image => String(image?.coverType || '').toLowerCase() === 'poster',
+  );
+  if (posterIndex < 0) return show;
+
+  const current = show.images[posterIndex];
+  show.images[posterIndex] = {
+    ...current,
+    url: imageUrl,
+    remoteUrl: imageUrl,
+    ...(Number.isInteger(poster.width) ? { width: poster.width } : {}),
+    ...(Number.isInteger(poster.height) ? { height: poster.height } : {}),
+    language: poster.iso_639_1,
+  };
+  return show;
+}
+
+function applyLocalizedBanner(show, banner) {
+  if ((!banner?.file_path && !banner?.image) || !Array.isArray(show?.images)) return show;
+
+  const imageUrl = banner.image || `https://image.tmdb.org/t/p/original${banner.file_path}`;
+  const bannerIndex = show.images.findIndex(
+    image => String(image?.coverType || '').toLowerCase() === 'banner',
+  );
+  if (bannerIndex < 0) return show;
+
+  const current = show.images[bannerIndex];
+  show.images[bannerIndex] = {
+    ...current,
+    url: imageUrl,
+    remoteUrl: imageUrl,
+    ...(Number.isInteger(banner.width) ? { width: banner.width } : {}),
+    ...(Number.isInteger(banner.height) ? { height: banner.height } : {}),
+    language: banner.iso_639_1 || banner.language || null,
+  };
+  return show;
+}
+
+function getPosterLanguage(translationData) {
+  if (SHOW_POSTER_MODE === 'always') return langIso1;
+  if (SHOW_POSTER_MODE !== 'native' || !translationData?.originalLanguage) return null;
+
+  const originalLanguage = translationData.originalLanguage;
+  return LANG_MAP[originalLanguage]?.iso1 ?? originalLanguage.slice(0, 2);
+}
+
+const SONARR_LANGUAGE_IDS = {
+  1: 'en', 2: 'fr', 3: 'es', 4: 'it', 5: 'de', 6: 'ja', 7: 'pt', 8: 'ru',
+  9: 'sv', 10: 'no', 11: 'da', 12: 'nl', 13: 'pl', 14: 'fi', 15: 'tr',
+  16: 'el', 17: 'zh', 18: 'ko',
+};
+
+function getSeriesPosterLanguage(series) {
+  if (SHOW_POSTER_MODE === 'always') return langIso1;
+  if (SHOW_POSTER_MODE !== 'native') return null;
+
+  const originalLanguage = series?.originalLanguage;
+  if (typeof originalLanguage === 'string') {
+    return LANG_MAP[originalLanguage]?.iso1 ?? originalLanguage.slice(0, 2);
+  }
+  return SONARR_LANGUAGE_IDS[originalLanguage?.id] ?? null;
+}
+
+async function enrichSonarrSeries(series) {
+  if ((!Array.isArray(series) && !series) || SHOW_POSTER_MODE === 'never') return series;
+
+  const isList = Array.isArray(series);
+  const entries = isList ? series : [series];
+
+  const enriched = await Promise.all(entries.map(async (show) => {
+    if (!show?.tvdbId || !Array.isArray(show.images)) return show;
+    const posterLanguage = getSeriesPosterLanguage(show);
+    const enriched = await optionalCall(
+      () => enrichShowArtwork(show, {
+        source: PRIMARY_SOURCE,
+        originalLanguage: posterLanguage,
+      }),
+      `Artwork lookup for series list ${show.tvdbId}`,
+    );
+    return enriched ?? show;
+  }));
+
+  return isList ? enriched : enriched[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -240,7 +334,7 @@ let tvdbTokenExpiry = 0;
 async function getTvdbToken() {
   if (tvdbToken && Date.now() < tvdbTokenExpiry) return tvdbToken;
 
-  const res = await fetchImplementation('https://api4.thetvdb.com/v4/login', {
+  const res = await getFetchImplementation()('https://api4.thetvdb.com/v4/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apikey: TVDB_API_KEY }),
@@ -279,6 +373,9 @@ async function resolveTmdbId(tvdbId) {
 // ---------------------------------------------------------------------------
 
 const tmdbDetailCache = new Map();
+const tmdbPosterCache = new Map();
+const tmdbBannerCache = new Map();
+const tvdbArtworkCache = new Map();
 
 async function fetchTmdbShowDetail(tmdbId) {
   if (tmdbDetailCache.has(tmdbId)) return tmdbDetailCache.get(tmdbId);
@@ -292,6 +389,140 @@ async function fetchTmdbShowDetail(tmdbId) {
   return data;
 }
 
+async function getTmdbShowPoster(tvdbId, translationData) {
+  if (SHOW_POSTER_MODE === 'never') return null;
+  const posterLanguage = getPosterLanguage(translationData);
+  if (!posterLanguage) return null;
+
+  try {
+    const tmdbId = await resolveTmdbId(tvdbId);
+    if (!tmdbId) return null;
+    const cacheKey = `${tmdbId}:${posterLanguage}`;
+    if (tmdbPosterCache.has(cacheKey)) return tmdbPosterCache.get(cacheKey);
+
+    const requestUrl = new URL(`https://api.themoviedb.org/3/tv/${tmdbId}/images`);
+    requestUrl.searchParams.set('include_image_language', `${posterLanguage},null`);
+    const res = await tmdbRequest(requestUrl);
+    if (!res.ok) return null;
+
+    const { posters } = await res.json();
+    const poster = selectTmdbPoster(posters, posterLanguage);
+    tmdbPosterCache.set(cacheKey, poster);
+    return poster;
+  } catch (err) {
+    console.warn(`TMDB poster fetch failed for tvdbId ${tvdbId}:`, formatError(err));
+    return null;
+  }
+}
+
+async function getTmdbShowBanner(tvdbId, translationData) {
+  if (SHOW_POSTER_MODE === 'never') return null;
+  const bannerLanguage = getPosterLanguage(translationData);
+  if (!bannerLanguage) return null;
+
+  try {
+    const tmdbId = await resolveTmdbId(tvdbId);
+    if (!tmdbId) return null;
+    const cacheKey = `${tmdbId}:${bannerLanguage}`;
+    if (tmdbBannerCache.has(cacheKey)) return tmdbBannerCache.get(cacheKey);
+
+    const requestUrl = new URL(`https://api.themoviedb.org/3/tv/${tmdbId}/images`);
+    requestUrl.searchParams.set('include_image_language', `${bannerLanguage},null`);
+    const res = await tmdbRequest(requestUrl);
+    if (!res.ok) return null;
+
+    const { backdrops } = await res.json();
+    const banner = selectTmdbBackdrop(backdrops, bannerLanguage);
+    tmdbBannerCache.set(cacheKey, banner);
+    return banner;
+  } catch (err) {
+    console.warn(`TMDB banner fetch failed for tvdbId ${tvdbId}:`, formatError(err));
+    return null;
+  }
+}
+
+async function getTvdbArtworks(tvdbId) {
+  if (tvdbArtworkCache.has(tvdbId)) return tvdbArtworkCache.get(tvdbId);
+
+  try {
+    const token = await getTvdbToken();
+    const res = await getFetchImplementation()(`https://api4.thetvdb.com/v4/series/${tvdbId}/artworks`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      tvdbToken = null;
+      return getTvdbArtworks(tvdbId);
+    }
+    if (!res.ok) return [];
+
+    const { data } = await res.json();
+    const artworks = Array.isArray(data?.artworks) ? data.artworks : [];
+    tvdbArtworkCache.set(tvdbId, artworks);
+    return artworks;
+  } catch (err) {
+    console.warn(`TVDB artwork fetch failed for ${tvdbId}:`, formatError(err));
+    return [];
+  }
+}
+
+function selectTvdbBanner(artworks, language) {
+  const banners = (artworks ?? []).filter(artwork => artwork?.type === 3 && artwork.image);
+  return banners.find(artwork => artwork.language === language)
+    ?? banners.find(artwork => artwork.language == null)
+    ?? null;
+}
+
+function getTvdbLanguage(language) {
+  if (!language) return null;
+  if (LANG_MAP[language]) return language;
+  return Object.entries(LANG_MAP).find(([, value]) => value.iso1 === language)?.[0] ?? language;
+}
+
+async function getTvdbShowBanner(tvdbId, translationData) {
+  if (SHOW_POSTER_MODE === 'never') return null;
+  const bannerLanguage = SHOW_POSTER_MODE === 'always'
+    ? LANGUAGE
+    : getTvdbLanguage(translationData?.originalLanguage);
+  if (!bannerLanguage) return null;
+  return selectTvdbBanner(await getTvdbArtworks(tvdbId), bannerLanguage);
+}
+
+async function getLocalizedBanner(tvdbId, translationData) {
+  const primaryFn = PRIMARY_SOURCE === 'tvdb' ? getTvdbShowBanner : getTmdbShowBanner;
+  const secondaryFn = SECONDARY_SOURCE === 'tvdb' ? getTvdbShowBanner : getTmdbShowBanner;
+  const [primary, secondary] = await Promise.all([
+    primaryFn(tvdbId, translationData),
+    SECONDARY_SOURCE ? secondaryFn(tvdbId, translationData) : Promise.resolve(null),
+  ]);
+  return primary ?? secondary;
+}
+
+async function getCanonicalArtworkTranslationData(tvdbId, fallback) {
+  try {
+    const tmdbId = await resolveTmdbId(tvdbId);
+    const detail = tmdbId ? await fetchTmdbShowDetail(tmdbId) : null;
+    if (detail?.original_language) {
+      return { source: 'tmdb', originalLanguage: detail.original_language };
+    }
+  } catch (err) {
+    console.warn(`TMDB original language lookup failed for artwork ${tvdbId}:`, formatError(err));
+  }
+  return fallback;
+}
+
+async function enrichShowArtwork(show, translationData) {
+  const canonicalTranslationData = await getCanonicalArtworkTranslationData(
+    show.tvdbId,
+    translationData,
+  );
+  const [poster, banner] = await Promise.all([
+    getTmdbShowPoster(show.tvdbId, canonicalTranslationData),
+    getLocalizedBanner(show.tvdbId, canonicalTranslationData),
+  ]);
+  applyLocalizedPoster(show, poster);
+  return applyLocalizedBanner(show, banner);
+}
+
 // ---------------------------------------------------------------------------
 // TVDB — traduction série
 // Retourne { name, overview, originalLanguage (ISO 639-2), source: 'tvdb' } ou null
@@ -300,14 +531,16 @@ async function fetchTmdbShowDetail(tmdbId) {
 async function getTvdbTranslation(tvdbId) {
   try {
     const token = await getTvdbToken();
-    const needsOrigLang = SHOW_TITLE_MODE === 'native' || SHOW_OVERVIEW_MODE === 'native';
+    const needsOrigLang = SHOW_TITLE_MODE === 'native'
+      || SHOW_OVERVIEW_MODE === 'native'
+      || SHOW_POSTER_MODE === 'native';
 
     const [transRes, seriesRes] = await Promise.all([
-      fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}/translations/${LANGUAGE}`, {
+      getFetchImplementation()(`https://api4.thetvdb.com/v4/series/${tvdbId}/translations/${LANGUAGE}`, {
         headers: { Authorization: `Bearer ${token}` },
       }),
       needsOrigLang
-         ? fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}`, {
+         ? getFetchImplementation()(`https://api4.thetvdb.com/v4/series/${tvdbId}`, {
             headers: { Authorization: `Bearer ${token}` },
           })
         : Promise.resolve(null),
@@ -336,7 +569,7 @@ async function getTvdbTranslation(tvdbId) {
       source: 'tvdb',
     };
   } catch (err) {
-    console.warn(`TVDB translation fetch failed for ${tvdbId}:`, err.message);
+    console.warn(`TVDB translation fetch failed for ${tvdbId}:`, formatError(err));
     return null;
   }
 }
@@ -348,7 +581,7 @@ async function getTvdbTranslation(tvdbId) {
 async function getTvdbSeasonIds(tvdbId) {
   try {
     const token = await getTvdbToken();
-    const res = await fetchImplementation(`https://api4.thetvdb.com/v4/series/${tvdbId}/seasons`, {
+    const res = await getFetchImplementation()(`https://api4.thetvdb.com/v4/series/${tvdbId}/seasons`, {
       headers: { Authorization: `Bearer ${token}` },
     });
 
@@ -360,7 +593,7 @@ async function getTvdbSeasonIds(tvdbId) {
     const official = (data ?? []).filter(s => !s.type?.type || s.type.type === 'official');
     return Object.fromEntries(official.map(s => [s.number, s.id]));
   } catch (err) {
-    console.warn(`TVDB season IDs fetch failed for ${tvdbId}:`, err.message);
+    console.warn(`TVDB season IDs fetch failed for ${tvdbId}:`, formatError(err));
     return {};
   }
 }
@@ -372,7 +605,7 @@ async function getTvdbSeasonIds(tvdbId) {
 async function getTvdbSeasonTranslation(seasonId, lang = LANGUAGE) {
   try {
     const token = await getTvdbToken();
-    const res = await fetchImplementation(
+    const res = await getFetchImplementation()(
       `https://api4.thetvdb.com/v4/seasons/${seasonId}/translations/${lang}`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
@@ -383,7 +616,7 @@ async function getTvdbSeasonTranslation(seasonId, lang = LANGUAGE) {
     const { data } = await res.json();
     return { name: data?.name || null, overview: data?.overview || null };
   } catch (err) {
-    console.warn(`TVDB season translation fetch failed for season ${seasonId}:`, err.message);
+    console.warn(`TVDB season translation fetch failed for season ${seasonId}:`, formatError(err));
     return null;
   }
 }
@@ -395,7 +628,7 @@ async function getTvdbSeasonTranslation(seasonId, lang = LANGUAGE) {
 async function getTvdbEpisodeTranslation(episodeId, lang = LANGUAGE) {
   try {
     const token = await getTvdbToken();
-    const res = await fetchImplementation(
+    const res = await getFetchImplementation()(
       `https://api4.thetvdb.com/v4/episodes/${episodeId}/translations/${lang}`,
       { headers: { Authorization: `Bearer ${token}` } },
     );
@@ -407,7 +640,7 @@ async function getTvdbEpisodeTranslation(episodeId, lang = LANGUAGE) {
     const { data } = await res.json();
     return { name: data?.name || null, overview: data?.overview || null };
   } catch (err) {
-    console.warn(`TVDB episode translation fetch failed for ${episodeId}:`, err.message);
+    console.warn(`TVDB episode translation fetch failed for ${episodeId}:`, formatError(err));
     return null;
   }
 }
@@ -439,7 +672,7 @@ async function getTmdbTranslation(tvdbId) {
       source: 'tmdb',
     };
   } catch (err) {
-    console.warn(`TMDB translation fetch failed for tvdbId ${tvdbId}:`, err.message);
+    console.warn(`TMDB translation fetch failed for tvdbId ${tvdbId}:`, formatError(err));
     return null;
   }
 }
@@ -459,7 +692,7 @@ async function getTmdbSeasonTranslation(tmdbId, seasonNumber, iso1 = langIso1) {
     const langTrans = selectTmdbTranslation(translations, iso1);
     return { name: langTrans?.data?.name || null, overview: langTrans?.data?.overview || null };
   } catch (err) {
-    console.warn(`TMDB season translation fetch failed (tmdbId ${tmdbId}, season ${seasonNumber}):`, err.message);
+    console.warn(`TMDB season translation fetch failed (tmdbId ${tmdbId}, season ${seasonNumber}):`, formatError(err));
     return null;
   }
 }
@@ -479,7 +712,7 @@ async function getTmdbEpisodeTranslation(tmdbId, seasonNumber, episodeNumber, is
     const langTrans = selectTmdbTranslation(translations, iso1);
     return { name: langTrans?.data?.name || null, overview: langTrans?.data?.overview || null };
   } catch (err) {
-    console.warn(`TMDB episode translation fetch failed (tmdbId ${tmdbId}, S${seasonNumber}E${episodeNumber}):`, err.message);
+    console.warn(`TMDB episode translation fetch failed (tmdbId ${tmdbId}, S${seasonNumber}E${episodeNumber}):`, formatError(err));
     return null;
   }
 }
@@ -494,7 +727,7 @@ async function getTmdbShowDefault(tmdbId) {
     const detail = await fetchTmdbShowDetail(tmdbId); // utilise le cache
     return detail ? { name: detail.name || null, overview: detail.overview || null } : null;
   } catch (err) {
-    console.warn(`TMDB show default fetch failed (tmdbId ${tmdbId}):`, err.message);
+    console.warn(`TMDB show default fetch failed (tmdbId ${tmdbId}):`, formatError(err));
     return null;
   }
 }
@@ -508,7 +741,7 @@ async function getTmdbSeasonDefault(tmdbId, seasonNumber) {
     const data = await res.json();
     return { name: data.name || null, overview: data.overview || null };
   } catch (err) {
-    console.warn(`TMDB season default fetch failed (tmdbId ${tmdbId}, season ${seasonNumber}):`, err.message);
+    console.warn(`TMDB season default fetch failed (tmdbId ${tmdbId}, season ${seasonNumber}):`, formatError(err));
     return null;
   }
 }
@@ -522,7 +755,7 @@ async function getTmdbEpisodeDefault(tmdbId, seasonNumber, episodeNumber) {
     const data = await res.json();
     return { name: data.name || null, overview: data.overview || null };
   } catch (err) {
-    console.warn(`TMDB episode default fetch failed (tmdbId ${tmdbId}, S${seasonNumber}E${episodeNumber}):`, err.message);
+    console.warn(`TMDB episode default fetch failed (tmdbId ${tmdbId}, S${seasonNumber}E${episodeNumber}):`, formatError(err));
     return null;
   }
 }
@@ -745,14 +978,26 @@ function applyTranslations(show, translationData, context = '', nativeShow = nul
   const native     = isNativeLanguage(translationData);
   const doTitle    = SHOW_TITLE_MODE    === 'always' || (SHOW_TITLE_MODE    === 'native' && native);
   const doOverview = SHOW_OVERVIEW_MODE === 'always' || (SHOW_OVERVIEW_MODE === 'native' && native);
+  const fallbackTitle = SHOW_TITLE_MODE !== 'never'
+    && SHOW_TITLE_PLACEHOLDER_FALLBACK
+    && isPlaceholder(translationData.name)
+    && !isPlaceholder(nativeShow?.title);
+  const fallbackOverview = SHOW_OVERVIEW_MODE !== 'never'
+    && SHOW_OVERVIEW_PLACEHOLDER_FALLBACK
+    && isPlaceholder(translationData.overview)
+    && !isPlaceholder(nativeShow?.overview);
 
-  if (doTitle && translationData.name) {
+  if (fallbackTitle) {
+    show.title = nativeShow.title;
+  } else if (doTitle && translationData.name) {
     console.log(`[${context}] title "${show.title}" → "${translationData.name}" (${translationData.source})`);
     show.title = translationData.name;
   } else if (SHOW_TITLE_MODE === 'native' && nativeShow?.title) {
     show.title = nativeShow.title;
   }
-  if (doOverview && translationData.overview) {
+  if (fallbackOverview) {
+    show.overview = nativeShow.overview;
+  } else if (doOverview && translationData.overview) {
     show.overview = translationData.overview;
   }
 }
@@ -762,218 +1007,38 @@ async function optionalCall(fn, context) {
   try {
     return await fn();
   } catch (err) {
-    console.warn(`${context} failed:`, err.message);
+    console.warn(`${context} failed:`, formatError(err));
     return null;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Skyhook — forward vers le vrai skyhook.sonarr.tv
-// ---------------------------------------------------------------------------
-
-const RETRYABLE_SKYHOOK_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
-
-function delay(milliseconds) {
-  return new Promise(resolve => setTimeout(resolve, milliseconds));
+function formatError(err) {
+  const causeCode = err?.cause?.code;
+  return causeCode ? `${err.message} (cause: ${causeCode})` : err.message;
 }
 
-function getRetryAfterMilliseconds(response) {
-  const value = response.headers?.get?.('retry-after');
-  if (!value) return null;
-
-  const seconds = Number(value);
-  if (Number.isFinite(seconds)) return Math.max(0, Math.min(seconds * 1000, 5000));
-
-  const date = Date.parse(value);
-  return Number.isNaN(date) ? null : Math.max(0, Math.min(date - Date.now(), 5000));
+function isPlaceholder(value) {
+  if (value == null) return true;
+  if (typeof value !== 'string') return false;
+  if (value.trim() === '') return true;
+  return PLACEHOLDER_VALUES.has(value.trim().toLowerCase());
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = SKYHOOK_TIMEOUT_MS) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+async function mapWithConcurrency(items, concurrency, mapper) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
 
-  try {
-    return await fetchImplementation(url, { ...options, signal: controller.signal });
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      const timeoutError = new Error(`Request timed out after ${timeoutMs}ms`);
-      timeoutError.code = 'ETIMEDOUT';
-      throw timeoutError;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-function classifySkyhookError(err) {
-  const code = err?.cause?.code || err?.code;
-  const retryableCodes = new Set([
-    'EAI_AGAIN',
-    'ECONNREFUSED',
-    'ECONNRESET',
-    'ENOTFOUND',
-    'ETIMEDOUT',
-    'UND_ERR_CONNECT_TIMEOUT',
-    'UND_ERR_SOCKET',
-  ]);
-
-  return {
-    retryable: retryableCodes.has(code),
-    reason: code || 'unknown',
-  };
-}
-
-async function fetchSkyhookResponse(urlPath) {
-  const url = `https://skyhook.sonarr.tv${urlPath}`;
-  const deadline = Date.now() + SKYHOOK_MAX_TOTAL_MS;
-
-  for (let attempt = 1; attempt <= SKYHOOK_MAX_ATTEMPTS; attempt += 1) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      const timeoutError = new Error(`Skyhook retry deadline exceeded after ${SKYHOOK_MAX_TOTAL_MS}ms`);
-      timeoutError.code = 'ETIMEDOUT';
-      throw timeoutError;
-    }
-
-    let response;
-    try {
-      response = await fetchWithTimeout(url, {}, Math.min(SKYHOOK_TIMEOUT_MS, remaining));
-    } catch (err) {
-      const classification = classifySkyhookError(err);
-      if (!classification.retryable || attempt === SKYHOOK_MAX_ATTEMPTS) throw err;
-      console.warn(`Skyhook request failed (attempt ${attempt}/${SKYHOOK_MAX_ATTEMPTS}):`, err.message);
-      const retryDelay = Math.min(
-        SKYHOOK_RETRY_DELAYS[attempt - 1] ?? SKYHOOK_RETRY_DELAYS.at(-1),
-        Math.max(0, deadline - Date.now()),
-      );
-      await delay(retryDelay);
-      continue;
-    }
-
-    if (response.ok || !RETRYABLE_SKYHOOK_STATUSES.has(response.status) || attempt === SKYHOOK_MAX_ATTEMPTS) {
-      return response;
-    }
-
-    const retryAfter = response.status === 429 ? getRetryAfterMilliseconds(response) : null;
-    const retryDelay = retryAfter ?? SKYHOOK_RETRY_DELAYS[attempt - 1] ?? SKYHOOK_RETRY_DELAYS.at(-1);
-    console.warn(`Skyhook returned ${response.status} (attempt ${attempt}/${SKYHOOK_MAX_ATTEMPTS}), retrying in ${retryDelay}ms`);
-    await delay(Math.min(retryDelay, Math.max(0, deadline - Date.now())));
-  }
-}
-
-function replaceMissingNextAiring(series) {
-  if (!Array.isArray(series)) return series;
-
-  return series.map(item => {
-    if (item && item.nextAiring == null && item.lastAired != null) {
-      return { ...item, nextAiring: item.lastAired };
-    }
-    return item;
-  });
-}
-
-function replaceMissingNextAiringDeep(value) {
-  if (Array.isArray(value)) return value.map(replaceMissingNextAiringDeep);
-  if (!value || typeof value !== 'object') return value;
-
-  const transformed = Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [key, replaceMissingNextAiringDeep(child)]),
-  );
-  if (transformed.nextAiring == null && transformed.lastAired != null) {
-    transformed.nextAiring = transformed.lastAired;
-  }
-  return transformed;
-}
-
-function isSonarrProxyRequest(req) {
-  if (!SONARR_UPSTREAM_URL) return false;
-  if (!SONARR_PROXY_HOSTNAME) return true;
-
-  const hostname = String(req.headers?.host || '').split(':')[0].toLowerCase();
-  return hostname === SONARR_PROXY_HOSTNAME.toLowerCase();
-}
-
-async function handleSonarrSeries(req, res, url) {
-  const seriesPath = url.pathname.replace(/\/+$/, '');
-  if (!isSonarrProxyRequest(req) || req.method !== 'GET' || seriesPath !== '/api/v3/series') {
-    return false;
-  }
-
-  const upstreamUrl = new URL(url.pathname + url.search, SONARR_UPSTREAM_URL);
-  const headers = {};
-  if (SONARR_API_KEY) headers['X-Api-Key'] = SONARR_API_KEY;
-
-  const upstream = await fetchWithTimeout(upstreamUrl, { headers }, SONARR_TIMEOUT_MS);
-  const contentType = upstream.headers.get('content-type') || 'application/json';
-  let body = await upstream.text();
-
-  if (SONARR_ACTIVITY_AS_NEXT_AIRING && upstream.ok && contentType.includes('json')) {
-    try {
-      body = JSON.stringify(replaceMissingNextAiring(JSON.parse(body)));
-    } catch (err) {
-      console.warn('Sonarr series response is not valid JSON:', err.message);
+  async function worker() {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await mapper(items[index], index);
     }
   }
 
-  res.writeHead(upstream.status, { 'Content-Type': contentType });
-  res.end(body);
-  return true;
-}
-
-async function handleSonarrProxy(req, res, url) {
-  if (!isSonarrProxyRequest(req) || url.pathname === '/health') return false;
-
-  const upstreamUrl = new URL(url.pathname + url.search, SONARR_UPSTREAM_URL);
-  const headers = { ...req.headers };
-  delete headers.host;
-  delete headers.connection;
-  if (SONARR_API_KEY) headers['x-api-key'] = SONARR_API_KEY;
-  if (req.headers?.host) {
-    headers.host = req.headers.host;
-    headers['x-forwarded-host'] = req.headers.host;
-  }
-  headers['x-forwarded-proto'] = req.headers?.['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http');
-
-  const options = { method: req.method, headers, redirect: 'manual' };
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    options.body = req;
-    options.duplex = 'half';
-  }
-
-  const upstream = await fetchWithTimeout(upstreamUrl, options, SONARR_TIMEOUT_MS);
-  let responseBody = Buffer.from(await upstream.arrayBuffer());
-  const contentType = upstream.headers.get('content-type') || '';
-  if (SONARR_ACTIVITY_AS_NEXT_AIRING && upstream.ok && contentType.includes('json')) {
-    try {
-      responseBody = Buffer.from(JSON.stringify(replaceMissingNextAiringDeep(JSON.parse(responseBody.toString()))));
-    } catch (err) {
-      console.warn('Sonarr JSON response could not be transformed:', err.message);
-    }
-  }
-
-  const responseHeaders = {};
-  upstream.headers.forEach((value, key) => {
-    if (!['connection', 'content-encoding', 'content-length', 'transfer-encoding'].includes(key)) {
-      responseHeaders[key] = value;
-    }
-  });
-  const location = upstream.headers.get('location');
-  if (location && req.headers?.host) {
-    const target = new URL(location, upstreamUrl);
-    const protocol = req.headers['x-forwarded-proto'] || (req.socket?.encrypted ? 'https' : 'http');
-    responseHeaders.location = `${protocol}://${req.headers.host}${target.pathname}${target.search}${target.hash}`;
-  }
-
-  res.writeHead(upstream.status, responseHeaders);
-  res.end(responseBody);
-  return true;
-}
-
-async function fetchSkyhook(urlPath) {
-  const res = await fetchSkyhookResponse(urlPath);
-  if (!res.ok) throw new Error(`Skyhook returned ${res.status} for ${urlPath}`);
-  return res.json();
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(Array.from({ length: workerCount }, worker));
+  return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -985,7 +1050,7 @@ async function handleRequest(req, res) {
   let fallbackBody = null;
 
   try {
-    if (await handleSonarrSeries(req, res, url)) return;
+    if (await handleSonarrSeries(req, res, url, enrichSonarrSeries)) return;
     if (await handleSonarrProxy(req, res, url)) return;
 
     // GET /v{1,2}/tvdb/shows/{language}/:tvdbId/:seasonType — fiche détaillée
@@ -1003,15 +1068,30 @@ async function handleRequest(req, res) {
 
       const nativeLanguage = toSkyhookLanguage(translationData?.originalLanguage);
       let nativeShow = null;
-      if (SHOW_TITLE_MODE === 'native' && nativeLanguage && !isNativeLanguage(translationData)) {
+      const needsNativeFallback = nativeLanguage && (
+        (SHOW_TITLE_PLACEHOLDER_FALLBACK && SHOW_TITLE_MODE !== 'never' && isPlaceholder(translationData?.name))
+        || (SHOW_OVERVIEW_PLACEHOLDER_FALLBACK && SHOW_OVERVIEW_MODE !== 'never' && isPlaceholder(translationData?.overview))
+        || (SEASON_TITLE_PLACEHOLDER_FALLBACK && SEASON_TITLE_MODE !== 'never' && show.seasons?.length > 0)
+        || (SEASON_OVERVIEW_PLACEHOLDER_FALLBACK && SEASON_OVERVIEW_MODE !== 'never' && show.seasons?.length > 0)
+        || (EPISODE_TITLE_PLACEHOLDER_FALLBACK && EPISODE_TITLE_MODE !== 'never' && show.episodes?.length > 0)
+        || (EPISODE_OVERVIEW_PLACEHOLDER_FALLBACK && EPISODE_OVERVIEW_MODE !== 'never' && show.episodes?.length > 0)
+      );
+      if (nativeLanguage && (needsNativeFallback || (SHOW_TITLE_MODE === 'native' && !isNativeLanguage(translationData)))) {
         try {
-          nativeShow = await fetchSkyhook(url.pathname.replace(/\/shows\/[a-z]{2,3}\//, `/shows/${nativeLanguage}/`));
+          nativeShow = isNativeLanguage(translationData)
+            ? originalShow
+            : await fetchSkyhook(url.pathname.replace(/\/shows\/[a-z]{2,3}\//, `/shows/${nativeLanguage}/`));
         } catch (err) {
-          console.warn(`Native Skyhook data unavailable for ${tvdbId}:`, err.message);
+          console.warn(`Native Skyhook data unavailable for ${tvdbId}:`, formatError(err));
         }
       }
 
       applyTranslations(show, translationData, `shows/${tvdbId}`, nativeShow);
+
+      await optionalCall(
+        () => enrichShowArtwork(show, translationData),
+        `Artwork lookup for show ${tvdbId}`,
+      );
 
       const native            = isNativeLanguage(translationData);
       const doSeasonTitle     = SEASON_TITLE_MODE     === 'always' || (SEASON_TITLE_MODE     === 'native' && native);
@@ -1041,22 +1121,36 @@ async function handleRequest(req, res) {
 
         if (needsSeasons) {
           const nativeSeasons = new Map((nativeShow?.seasons ?? []).map(season => [season.seasonNumber, season]));
-          show.seasons = await Promise.all(
-            show.seasons.map(async (season) => {
+          show.seasons = await mapWithConcurrency(
+            show.seasons,
+            TRANSLATION_MAX_CONCURRENCY,
+            async (season) => {
               try {
                 const t = await getSeasonTranslation(season.seasonNumber, tvdbSeasonIds, tmdbId, subLang, subLangIso1);
                 const nativeSeason = nativeSeasons.get(season.seasonNumber);
-                if (doSeasonTitle && t?.name) {
+                if (SEASON_TITLE_MODE !== 'never'
+                  && SEASON_TITLE_PLACEHOLDER_FALLBACK
+                  && isPlaceholder(t?.name)
+                  && !isPlaceholder(nativeSeason?.name)) {
+                  season.name = nativeSeason.name;
+                } else if (doSeasonTitle && t?.name) {
                   season.name = t.name;
                 } else if (SEASON_TITLE_MODE === 'native' && nativeSeason?.name) {
                   season.name = nativeSeason.name;
                 }
-                if (doSeasonOverview && t?.overview) season.overview = t.overview;
+                if (SEASON_OVERVIEW_MODE !== 'never'
+                  && SEASON_OVERVIEW_PLACEHOLDER_FALLBACK
+                  && isPlaceholder(t?.overview)
+                  && !isPlaceholder(nativeSeason?.overview)) {
+                  season.overview = nativeSeason.overview;
+                } else if (doSeasonOverview && t?.overview) {
+                  season.overview = t.overview;
+                }
               } catch (err) {
-                console.warn(`Season ${season.seasonNumber} translation failed for ${tvdbId}:`, err.message);
+                console.warn(`Season ${season.seasonNumber} translation failed for ${tvdbId}:`, formatError(err));
               }
               return season;
-            }),
+            },
           );
           console.log(`[shows/${tvdbId}] ${show.seasons.length} seasons processed`);
         }
@@ -1066,22 +1160,36 @@ async function handleRequest(req, res) {
             `${episode.seasonNumber}:${episode.episodeNumber}`,
             episode,
           ]));
-          show.episodes = await Promise.all(
-            show.episodes.map(async (episode) => {
+          show.episodes = await mapWithConcurrency(
+            show.episodes,
+            TRANSLATION_MAX_CONCURRENCY,
+            async (episode) => {
               try {
                 const t = await getEpisodeTranslation(episode, tmdbId, subLang, subLangIso1);
                 const nativeEpisode = nativeEpisodes.get(`${episode.seasonNumber}:${episode.episodeNumber}`);
-                if (doEpisodeTitle && t?.name) {
+                if (EPISODE_TITLE_MODE !== 'never'
+                  && EPISODE_TITLE_PLACEHOLDER_FALLBACK
+                  && isPlaceholder(t?.name)
+                  && !isPlaceholder(nativeEpisode?.title)) {
+                  episode.title = nativeEpisode.title;
+                } else if (doEpisodeTitle && t?.name) {
                   episode.title = t.name;
                 } else if (EPISODE_TITLE_MODE === 'native' && nativeEpisode?.title) {
                   episode.title = nativeEpisode.title;
                 }
-                if (doEpisodeOverview && t?.overview) episode.overview = t.overview;
+                if (EPISODE_OVERVIEW_MODE !== 'never'
+                  && EPISODE_OVERVIEW_PLACEHOLDER_FALLBACK
+                  && isPlaceholder(t?.overview)
+                  && !isPlaceholder(nativeEpisode?.overview)) {
+                  episode.overview = nativeEpisode.overview;
+                } else if (doEpisodeOverview && t?.overview) {
+                  episode.overview = t.overview;
+                }
               } catch (err) {
-                console.warn(`Episode ${episode.seasonNumber}x${episode.episodeNumber} translation failed for ${tvdbId}:`, err.message);
+                console.warn(`Episode ${episode.seasonNumber}x${episode.episodeNumber} translation failed for ${tvdbId}:`, formatError(err));
               }
               return episode;
-            }),
+            },
           );
           console.log(`[shows/${tvdbId}] ${show.episodes.length} episodes processed`);
         }
@@ -1103,8 +1211,12 @@ async function handleRequest(req, res) {
           try {
             const translationData = await getTranslationData(show.tvdbId);
             applyTranslations(show, translationData, `search/${show.tvdbId}`);
+            await optionalCall(
+              () => enrichShowArtwork(show, translationData),
+              `Artwork lookup for search result ${show.tvdbId}`,
+            );
           } catch (err) {
-            console.warn(`Translation failed for search result ${show.tvdbId}:`, err.message);
+            console.warn(`Translation failed for search result ${show.tvdbId}:`, formatError(err));
             return originalShow;
           }
           return show;
@@ -1131,52 +1243,13 @@ async function handleRequest(req, res) {
 
   } catch (err) {
     if (fallbackBody !== null) {
-      console.warn(`Translation enrichment failed for ${req.method} ${req.url}, returning original Skyhook data:`, err.message);
+      console.warn(`Translation enrichment failed for ${req.method} ${req.url}, returning original Skyhook data:`, formatError(err));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify(fallbackBody));
     }
-    console.error(`Error handling ${req.method} ${req.url}:`, err.message);
+    console.error(`Error handling ${req.method} ${req.url}:`, formatError(err));
     res.writeHead(502, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Bad gateway', detail: err.message }));
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Génération automatique des certificats TLS si absents
-// ---------------------------------------------------------------------------
-
-function ensureCertificates() {
-  if (!CERT_DIR) return;
-
-  const caKey  = path.join(CERT_DIR, 'ca.key');
-  const caCrt  = path.join(CERT_DIR, 'ca.crt');
-  const srvKey = path.join(CERT_DIR, 'server.key');
-  const srvCrt = path.join(CERT_DIR, 'server.crt');
-  const csrTmp = path.join(CERT_DIR, 'server.csr');
-  const sanTmp = path.join(CERT_DIR, 'san.cnf');
-
-  if (!fs.existsSync(srvCrt) || !fs.existsSync(srvKey)) {
-    console.log('TLS certificates not found — generating...');
-    fs.mkdirSync(CERT_DIR, { recursive: true });
-    const certificateNames = ['skyhook.sonarr.tv'];
-    if (SONARR_PROXY_HOSTNAME && !certificateNames.includes(SONARR_PROXY_HOSTNAME)) {
-      certificateNames.push(SONARR_PROXY_HOSTNAME);
-    }
-    const certificateSubject = SONARR_PROXY_HOSTNAME || 'skyhook.sonarr.tv';
-    fs.writeFileSync(sanTmp, `subjectAltName=${certificateNames.map(name => `DNS:${name}`).join(',')}`);
-    try {
-      execSync(`openssl genrsa -out "${caKey}" 4096 2>/dev/null`);
-      execSync(`openssl req -new -x509 -days 3650 -key "${caKey}" -out "${caCrt}" -subj "/CN=Glossarr CA"`);
-      execSync(`openssl genrsa -out "${srvKey}" 2048 2>/dev/null`);
-      execSync(`openssl req -new -key "${srvKey}" -out "${csrTmp}" -subj "/CN=${certificateSubject}"`);
-      execSync(`openssl x509 -req -days 3650 -in "${csrTmp}" -CA "${caCrt}" -CAkey "${caKey}" -CAcreateserial -out "${srvCrt}" -extfile "${sanTmp}"`);
-      console.log(`TLS certificates generated in ${CERT_DIR}`);
-      console.log(`  → ca.crt: mount this into Sonarr to trust Glossarr`);
-    } finally {
-      for (const f of [csrTmp, sanTmp, path.join(CERT_DIR, 'ca.srl')]) {
-        fs.rmSync(f, { force: true });
-      }
-    }
   }
 }
 
@@ -1186,16 +1259,20 @@ function ensureCertificates() {
 
 async function startServer() {
   validateConfiguration();
-  ensureCertificates();
+  ensureCertificates(CERT_DIR, SONARR_PROXY_HOSTNAME);
 
   if (ANIME_PRIMARY_SOURCE || ANIME_SECONDARY_SOURCE) {
     await loadAnimeMapping();
   }
 
-  const logLine = `language: ${LANGUAGE}, primary: ${PRIMARY_SOURCE}, secondary: ${SECONDARY_SOURCE ?? 'none'}, anime: ${ANIME_PRIMARY_SOURCE ?? 'none'}/${ANIME_SECONDARY_SOURCE ?? 'none'}, show: ${SHOW_TITLE_MODE}/${SHOW_OVERVIEW_MODE}, season: ${SEASON_TITLE_MODE}/${SEASON_OVERVIEW_MODE}, episode: ${EPISODE_TITLE_MODE}/${EPISODE_OVERVIEW_MODE}`;
+  const logLine = `language: ${LANGUAGE}, primary: ${PRIMARY_SOURCE}, secondary: ${SECONDARY_SOURCE ?? 'none'}, anime: ${ANIME_PRIMARY_SOURCE ?? 'none'}/${ANIME_SECONDARY_SOURCE ?? 'none'}, show: ${SHOW_TITLE_MODE}/${SHOW_OVERVIEW_MODE}/${SHOW_POSTER_MODE}, season: ${SEASON_TITLE_MODE}/${SEASON_OVERVIEW_MODE}, episode: ${EPISODE_TITLE_MODE}/${EPISODE_OVERVIEW_MODE}`;
 
   // HTTP — toujours actif (healthcheck + mode dev)
-  http.createServer(handleRequest).listen(PORT_HTTP, () => {
+  const httpServer = http.createServer(handleRequest);
+  httpServer.on('upgrade', (req, socket, head) => {
+    if (!handleSonarrUpgrade(req, socket, head)) socket.destroy();
+  });
+  httpServer.listen(PORT_HTTP, () => {
     console.log(`HTTP  listening on :${PORT_HTTP}  (${logLine})`);
   });
 
@@ -1203,7 +1280,11 @@ async function startServer() {
   if (CERT_DIR) {
     const key  = fs.readFileSync(path.join(CERT_DIR, 'server.key'));
     const cert = fs.readFileSync(path.join(CERT_DIR, 'server.crt'));
-    https.createServer({ key, cert }, handleRequest).listen(PORT_HTTPS, () => {
+    const httpsServer = https.createServer({ key, cert }, handleRequest);
+    httpsServer.on('upgrade', (req, socket, head) => {
+      if (!handleSonarrUpgrade(req, socket, head)) socket.destroy();
+    });
+    httpsServer.listen(PORT_HTTPS, () => {
       console.log(`HTTPS listening on :${PORT_HTTPS} (${logLine})`);
     });
   }
@@ -1211,7 +1292,7 @@ async function startServer() {
 
 if (require.main === module) {
   startServer().catch(err => {
-    console.error('Failed to start Glossarr:', err.message);
+    console.error('Failed to start Glossarr:', formatError(err));
     process.exitCode = 1;
   });
 }
@@ -1222,12 +1303,20 @@ module.exports = {
   replaceMissingNextAiring,
   buildTmdbRequest,
   selectTmdbTranslation,
+  selectTmdbPoster,
+  selectTmdbBackdrop,
+  selectTvdbBanner,
+  applyLocalizedPoster,
+  applyLocalizedBanner,
+  getPosterLanguage,
+  getTmdbShowPoster,
   isSonarrProxyRequest,
   handleSonarrSeries,
   handleSonarrProxy,
   fetchWithTimeout,
   handleRequest,
   classifySkyhookError,
+  normalizeSkyhookPath,
   setFetchImplementation,
   startServer,
 };

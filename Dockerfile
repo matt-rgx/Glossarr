@@ -6,6 +6,7 @@ WORKDIR /app
 
 COPY package.json .
 COPY proxy.js .
+COPY src ./src
 
 EXPOSE 3000 3443
 # GLOSSARR_PORT overrides 3443 (e.g. set to 443 for direct Docker network use)

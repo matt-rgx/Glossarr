@@ -1,6 +1,16 @@
 'use strict';
 
 process.env.TVDB_API_KEY = 'test-key';
+// These fixtures exercise the TVDB-primary fallback path explicitly.
+process.env.PRIMARY_TRANSLATION_SOURCE = 'tvdb';
+process.env.SECONDARY_TRANSLATION_SOURCE = 'tmdb';
+process.env.TRANSLATION_MAX_CONCURRENCY = '2';
+process.env.SHOW_TITLE_PLACEHOLDER_FALLBACK = 'true';
+process.env.SHOW_OVERVIEW_PLACEHOLDER_FALLBACK = 'true';
+process.env.SEASON_TITLE_PLACEHOLDER_FALLBACK = 'true';
+process.env.SEASON_OVERVIEW_PLACEHOLDER_FALLBACK = 'true';
+process.env.EPISODE_TITLE_PLACEHOLDER_FALLBACK = 'true';
+process.env.EPISODE_OVERVIEW_PLACEHOLDER_FALLBACK = 'true';
 process.env.SONARR_UPSTREAM_URL = 'http://sonarr.test';
 process.env.SONARR_PROXY_HOSTNAME = 'sonarr.test';
 process.env.SONARR_ACTIVITY_AS_NEXT_AIRING = 'true';
@@ -140,6 +150,19 @@ test('forwards non-series Sonarr routes through the configured upstream', async 
   assert.equal(res.body.toString(), '<html>Sonarr</html>');
 });
 
+test('disables caching for transformed Sonarr series responses', async () => {
+  setFetchImplementation(async () => jsonResponse([
+    { tvdbId: 123, images: [{ coverType: 'poster', url: 'https://skyhook/poster.jpg' }] },
+  ]));
+
+  const res = responseCapture();
+  await handleRequest(request('/api/v3/series', 'sonarr.test'), res);
+
+  assert.equal(res.status, 200);
+  assert.equal(res.headers['Cache-Control'], 'no-store, max-age=0');
+  assert.equal(res.headers.Pragma, 'no-cache');
+});
+
 test('only retries known transient network errors', () => {
   assert.deepEqual(classifySkyhookError({ code: 'ECONNRESET' }), {
     retryable: true,
@@ -221,6 +244,69 @@ test('returns the original show when enrichment fails', async () => {
   assert.deepEqual(JSON.parse(res.body), original);
 });
 
+test('falls back to original-language values for configured placeholders', async () => {
+  const localized = {
+    tvdbId: 123,
+    title: 'Skyhook title',
+    overview: 'Skyhook overview',
+    seasons: [{ seasonNumber: 1, name: 'Localized season', overview: 'Localized overview' }],
+    episodes: [
+      { tvdbId: 10, seasonNumber: 1, episodeNumber: 1, title: 'Localized episode', overview: 'Localized episode overview' },
+      { tvdbId: 11, seasonNumber: 1, episodeNumber: 2, title: 'Localized episode 2', overview: 'Localized episode overview 2' },
+    ],
+  };
+  const originalLanguage = {
+    ...localized,
+    title: 'Original title',
+    overview: 'Original overview',
+    seasons: [{ seasonNumber: 1, name: 'Original season', overview: 'Original season overview' }],
+    episodes: [
+      { tvdbId: 10, seasonNumber: 1, episodeNumber: 1, title: 'Original episode', overview: 'Original episode overview' },
+      { tvdbId: 11, seasonNumber: 1, episodeNumber: 2, title: 'Original episode 2', overview: 'Original episode overview 2' },
+    ],
+  };
+
+  setFetchImplementation(async (url) => {
+    if (url.includes('/v2/tvdb/shows/eng/123')) return jsonResponse(originalLanguage);
+    if (url.startsWith('https://skyhook.sonarr.tv/')) return jsonResponse(localized);
+    if (url.endsWith('/login')) return jsonResponse({ data: { token: 'test-token' } });
+    if (url.includes('/series/123/translations/fra')) {
+      return jsonResponse({ data: { name: 'TBA', overview: 'TBD' } });
+    }
+    if (url.endsWith('/series/123')) return jsonResponse({ data: { originalLanguage: 'eng' } });
+    if (url.endsWith('/series/123/seasons')) {
+      return jsonResponse({ data: [{ number: 1, id: 101, type: { type: 'official' } }] });
+    }
+    if (url.includes('/seasons/101/translations/fra')) {
+      return jsonResponse({ data: { name: 'TBA', overview: 'TBD' } });
+    }
+    if (url.includes('/episodes/10/translations/fra')) {
+      return jsonResponse({ data: { name: 'TBA', overview: '' } });
+    }
+    if (url.includes('/episodes/11/translations/fra')) {
+      return jsonResponse({ data: { name: 'Localized episode 2', overview: 'Localized episode overview 2' } });
+    }
+    throw new Error(`Unexpected URL in test: ${url}`);
+  });
+
+  const res = responseCapture();
+  await handleRequest(request('/v2/tvdb/shows/fra/123'), res);
+
+  const result = JSON.parse(res.body);
+  assert.equal(res.status, 200);
+  assert.equal(result.title, 'Original title');
+  assert.equal(result.overview, 'Original overview');
+  assert.deepEqual(result.seasons[0], {
+    seasonNumber: 1,
+    name: 'Original season',
+    overview: 'Original season overview',
+  });
+  assert.deepEqual(result.episodes.map(({ title, overview }) => ({ title, overview })), [
+    { title: 'Original episode', overview: 'Original episode overview' },
+    { title: 'Original episode 2', overview: 'Localized episode overview 2' },
+  ]);
+});
+
 test('preserves translated siblings when one episode translation fails', async () => {
   const original = {
     tvdbId: 123,
@@ -257,6 +343,43 @@ test('preserves translated siblings when one episode translation fails', async (
     { tvdbId: 10, seasonNumber: 1, episodeNumber: 1, title: 'Episode one', overview: 'Synopsis traduit' },
     { tvdbId: 11, seasonNumber: 1, episodeNumber: 2, title: 'Episode two', overview: 'Overview two' },
   ]);
+});
+
+test('bounds concurrent episode translations without reordering them', async () => {
+  const episodes = Array.from({ length: 6 }, (_, index) => ({
+    tvdbId: index + 10,
+    seasonNumber: 1,
+    episodeNumber: index + 1,
+    title: `Episode ${index + 1}`,
+    overview: `Overview ${index + 1}`,
+  }));
+  const original = { tvdbId: 123, title: 'Original show', overview: 'Original overview', seasons: [], episodes };
+  let active = 0;
+  let maximumActive = 0;
+
+  setFetchImplementation(async (url) => {
+    if (url.startsWith('https://skyhook.sonarr.tv/')) return jsonResponse(original);
+    if (url.endsWith('/login')) return jsonResponse({ data: { token: 'test-token' } });
+    if (url.includes('/series/123/translations/fra')) {
+      return jsonResponse({ data: { name: 'Série originale', overview: 'Synopsis original' } });
+    }
+    if (url.endsWith('/series/123')) return jsonResponse({ data: { originalLanguage: 'eng' } });
+    if (url.includes('/episodes/')) {
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      active -= 1;
+      return jsonResponse({ data: { name: 'Épisode traduit', overview: 'Synopsis traduit' } });
+    }
+    throw new Error(`Unexpected URL in test: ${url}`);
+  });
+
+  const res = responseCapture();
+  await handleRequest(request('/v2/tvdb/shows/fra/123'), res);
+
+  assert.equal(res.status, 200);
+  assert.equal(maximumActive, 2);
+  assert.deepEqual(JSON.parse(res.body).episodes.map(episode => episode.episodeNumber), [1, 2, 3, 4, 5, 6]);
 });
 
 test('preserves translated siblings when one season translation fails', async () => {

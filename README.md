@@ -22,6 +22,7 @@ Sonarr fetches TV metadata from Skyhook, which is almost exclusively in English.
 ## Features
 
 - Translates **show**, **season**, and **episode** metadata (title + overview)
+- Can replace series posters and banners with localized artwork while preserving other images
 - Supports **TVDB** and **TMDB** as translation sources, with automatic field-level fallback
 - Granular per-field control: `always`, `never`, or `native` (translate only if the show's original language matches yours)
 - Dual-source support: fetch from both TVDB and TMDB in parallel, merge field by field
@@ -31,7 +32,7 @@ Sonarr fetches TV metadata from Skyhook, which is almost exclusively in English.
 
 ## Security
 
-Glossarr has **zero npm dependencies**. There is no `node_modules`, no third-party package to audit, and no supply chain attack surface. The entire codebase is a single `proxy.js` file and a few shell scripts — readable end to end in a few minutes.
+Glossarr has **zero npm dependencies**. There is no `node_modules`, no third-party package to audit, and no npm supply chain attack surface. The proxy is implemented with Node.js built-ins in a small set of readable modules.
 
 If you're evaluating whether to run this on your homelab, that's the shortest security audit you'll ever do.
 
@@ -48,6 +49,12 @@ introduced by Sonarr v5:
 The language used by v5 is the ISO-639-2 code configured through `LANGUAGE`,
 such as `fra` or `eng`. Glossarr keeps the original query parameters, so
 search options such as the requested sort order continue to reach SkyHook.
+
+Sonarr v4 clients still send V1 requests. SkyHook's current upstream serves the
+equivalent V2 endpoints, so Glossarr keeps the V1 routes for Sonarr v4 and
+translates them to V2 internally. Sonarr v5 requests already use V2 directly.
+Both versions use the same translation and fallback pipeline and have been
+validated against live Sonarr v4 and v5 containers.
 
 Both API versions use the same translation and fallback pipeline. Routes that
 Glossarr does not handle explicitly are passed through to SkyHook unchanged.
@@ -238,8 +245,8 @@ The HTTP port is fixed at `3000`; the HTTPS port can be changed with
 
 | Variable | Default | Values | Description |
 |---|---|---|---|
-| `PRIMARY_TRANSLATION_SOURCE` | `tvdb` | `tvdb`, `tmdb` | Primary source for translations |
-| `SECONDARY_TRANSLATION_SOURCE` | _(none)_ | `tvdb`, `tmdb` | Fallback source if a field is missing from the primary |
+| `PRIMARY_TRANSLATION_SOURCE` | `tmdb` | `tvdb`, `tmdb` | Primary source for translations |
+| `SECONDARY_TRANSLATION_SOURCE` | `tvdb` | `tvdb`, `tmdb` | Fallback source if a field is missing from the primary |
 
 When both sources are configured, Glossarr fetches from both in parallel and merges results field by field — title and overview are resolved independently.
 
@@ -266,6 +273,7 @@ Each field can be controlled independently:
 |---|---|---|
 | `SHOW_TITLE_MODE` | `native` | Show title |
 | `SHOW_OVERVIEW_MODE` | `always` | Show overview |
+| `SHOW_POSTER_MODE` | `never` | Series poster: `always`, `native`, or `never` |
 | `SEASON_TITLE_MODE` | `native` | Season name |
 | `SEASON_OVERVIEW_MODE` | `always` | Season overview |
 | `EPISODE_TITLE_MODE` | `native` | Episode title |
@@ -280,6 +288,32 @@ Available modes:
 | `native` | Replace only if the show's original language matches your configured `LANGUAGE` |
 
 > **Example:** With `LANGUAGE=fra` and `SHOW_TITLE_MODE=native`, a French show like *Les Revenants* will have its title translated, but *Breaking Bad* will keep its original title.
+
+### Placeholder fallback
+
+Localized metadata can contain placeholders such as `TBA`, `TBD`, or an empty
+value. Placeholder fallback is disabled by default and can be enabled
+independently for show, season, and episode titles and overviews. When enabled,
+Glossarr uses the original-language SkyHook value only when the localized value
+is empty or exactly matches one of `PLACEHOLDER_VALUES`. Matching ignores case
+and surrounding whitespace; values containing a placeholder as part of a longer
+text are not replaced. If no original-language value is available, the
+localized value is kept unchanged.
+
+```env
+EPISODE_TITLE_PLACEHOLDER_FALLBACK=true
+EPISODE_OVERVIEW_PLACEHOLDER_FALLBACK=true
+PLACEHOLDER_VALUES=TBA,TBD
+```
+
+`SHOW_POSTER_MODE` applies the same language-aware policy to the first existing
+`poster` image on a series detail response. Posters are selected from TMDB using
+the configured `LANGUAGE`. `always` attempts to use a poster in the configured
+language for every show, `native` uses a poster in the show's original language,
+and `never` leaves SkyHook artwork unchanged. Localized banners are selected
+from TVDB when available. If an artwork provider has no matching image, or the
+request fails, the original SkyHook artwork is returned unchanged. Fanart,
+season images, and episode images are not modified.
 
 ### Anime sources
 
@@ -321,6 +355,7 @@ timeout, and `429 Retry-After` is respected up to a short maximum delay.
 | `SKYHOOK_TIMEOUT_MS` | `5000` | Maximum duration of one SkyHook request attempt |
 | `SKYHOOK_MAX_ATTEMPTS` | `3` | Total number of attempts for retryable failures |
 | `SKYHOOK_MAX_TOTAL_MS` | `10000` | Maximum duration for all attempts of one request |
+| `TRANSLATION_MAX_CONCURRENCY` | `8` | Maximum number of season or episode translations processed concurrently |
 
 Translation is optional enrichment: when a translation provider fails, Glossarr
 keeps the original SkyHook metadata and returns a successful response. Failures
